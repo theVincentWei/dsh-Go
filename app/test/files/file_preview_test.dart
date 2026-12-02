@@ -209,6 +209,11 @@ void main() {
     expect(previewModeOf('a.wav'), PreviewMode.player);
     expect(previewModeOf('a.flac'), PreviewMode.player);
     expect(previewModeOf('a.m4a'), PreviewMode.player);
+    expect(previewModeOf('lid.stl'), PreviewMode.model3d, reason: '3D 打印模型走内置 three.js 视图');
+    expect(previewModeOf('LID.STL'), PreviewMode.model3d, reason: '扩展名大小写不敏感');
+    expect(previewModeOf('part.3mf'), PreviewMode.model3d);
+    expect(previewModeOf('robot.glb'), PreviewMode.model3d);
+    expect(previewModeOf('robot.gltf'), PreviewMode.model3d);
     expect(isTextLikePath('lib/main.dart'), isTrue);
     expect(isTextLikePath('LICENSE'), isTrue);
     expect(isTextLikePath('blob.bin'), isFalse);

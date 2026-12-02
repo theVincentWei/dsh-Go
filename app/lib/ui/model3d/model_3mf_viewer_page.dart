@@ -1,5 +1,6 @@
 import 'dart:convert';
 import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart' show rootBundle;
@@ -8,22 +9,37 @@ import 'package:webview_flutter/webview_flutter.dart';
 import '../../l10n/l10n.dart';
 import '../theme/app_icons.dart';
 
-/// Interactive 3MF/GLB preview, route A: a WebView running the bundled
-/// three.js viewer (`assets/model3d/viewer.html`, official ThreeMFLoader and
-/// GLTFLoader — the loader is picked from the file extension), talking to
-/// Dart through the `ModelViewer` JavaScript channel.
+/// Interactive 3MF/STL/GLB preview, route A: a WebView running the bundled
+/// three.js viewer (`assets/model3d/viewer.html`, official ThreeMFLoader,
+/// STLLoader and GLTFLoader — the loader is picked from the file extension),
+/// talking to Dart through the `ModelViewer` JavaScript channel.
 ///
 /// The viewer assets are served over a loopback-only HTTP server instead of
 /// `loadFlutterAsset`: ES module scripts (`<script type="module">` + the
 /// import map three.js needs) are CORS-blocked on `file://` origins, and
 /// `loadFlutterAsset` lands there. HTTP on 127.0.0.1 gives every module a
 /// same-origin http fetch, on Android and iOS alike. Only paths inside
-/// `assets/model3d/` are served.
+/// `assets/model3d/` are served — plus one `/model` route that serves the
+/// in-memory bytes handed to the [Model3mfViewerPage.bytes] constructor
+/// (picked drafts and workspace files).
 ///
 /// One finger orbits, two fingers pan/zoom — those gestures belong to the
 /// viewer inside the WebView; the page adds no Flutter-level recognizers.
 class Model3mfViewerPage extends StatefulWidget {
-  const Model3mfViewerPage({super.key, this.assetPath = sampleAssetPath, this.title});
+  const Model3mfViewerPage({super.key, this.assetPath = sampleAssetPath, this.title})
+    : modelName = null,
+      modelBytes = null;
+
+  /// An in-memory model (a picked draft, or workspace bytes fetched by the
+  /// caller): served by this page's loopback server at `/model`, so the
+  /// viewer fetches it same-origin. The extension of [modelName] picks the
+  /// bundled three.js loader (`.stl` / `.3mf` / `.glb` / `.gltf`).
+  const Model3mfViewerPage.bytes({
+    super.key,
+    required this.modelName,
+    required Future<Uint8List> Function() this.modelBytes,
+    this.title,
+  }) : assetPath = null;
 
   static const sampleAssetPath = 'assets/model3d/sample.3mf';
   static const sampleGlbAssetPath = 'assets/model3d/sample.glb';
@@ -32,12 +48,30 @@ class Model3mfViewerPage extends StatefulWidget {
 
   /// Flutter asset to load once the viewer reports ready. viewer.html picks
   /// the bundled three.js loader from the extension: `.3mf` -> ThreeMFLoader,
-  /// `.glb`/`.gltf` -> GLTFLoader (both vendored into `assets/model3d/`).
-  /// [assetPath] is a Flutter asset path (`assets/...`); it is converted to a
-  /// path relative to viewer.html before being handed to the viewer's
-  /// `loadModel` (which fetches relative to its own URL).
-  final String assetPath;
+  /// `.stl` -> STLLoader, `.glb`/`.gltf` -> GLTFLoader (all vendored into
+  /// `assets/model3d/`). [assetPath] is a Flutter asset path (`assets/...`);
+  /// it is converted to a path relative to viewer.html before being handed to
+  /// the viewer's `loadModel` (which fetches relative to its own URL).
+  final String? assetPath;
+
+  /// Display name of the in-memory model ([bytes] constructor); also the
+  /// served extension, which picks the loader.
+  final String? modelName;
+
+  /// Bytes source for the [bytes] constructor; read lazily on the viewer's
+  /// first `/model` request and cached for the page's lifetime.
+  final Future<Uint8List> Function()? modelBytes;
+
+  /// AppBar title; derived from the model name when null.
   final String? title;
+
+  /// What to push to the viewer once it signals ready, or null to keep the
+  /// page's own sample model.
+  String? get _pushTarget {
+    if (modelBytes != null) return '/model';
+    final path = assetPath;
+    return path == sampleAssetPath ? null : path;
+  }
 
   @override
   State<Model3mfViewerPage> createState() => _Model3mfViewerPageState();
@@ -52,6 +86,7 @@ class _ViewerStats {
 class _Model3mfViewerPageState extends State<Model3mfViewerPage> {
   late final WebViewController _controller;
   HttpServer? _assetServer;
+  Uint8List? _modelData;
   bool _viewerReady = false;
   bool _loading = true;
   bool _failed = false;
@@ -67,10 +102,11 @@ class _Model3mfViewerPageState extends State<Model3mfViewerPage> {
       ..setNavigationDelegate(
         NavigationDelegate(
           onPageFinished: (_) {
-            // The page's own default model is the sample; when the requested
-            // model differs, push it over once the viewer signalled ready.
-            if (_viewerReady && widget.assetPath != Model3mfViewerPage.sampleAssetPath) {
-              _pushModel(widget.assetPath);
+            // The page's own default model is the sample; when a real model
+            // is requested, push it over once the viewer signalled ready.
+            if (_viewerReady) {
+              final target = widget._pushTarget;
+              if (target != null) _pushModel(target);
             }
           },
         ),
@@ -100,9 +136,14 @@ class _Model3mfViewerPageState extends State<Model3mfViewerPage> {
 
   Future<void> _serveAsset(HttpRequest request) async {
     final path = request.uri.path;
-    // Loopback-only server; still, only serve inside the viewer's asset dir.
+    // Loopback-only server; still, only serve inside the viewer's asset dir —
+    // plus the one `/model` route for the in-memory model, if any.
     if (path.isEmpty || path.contains('..') || !path.startsWith('/')) {
       return _closeWith(request, HttpStatus.badRequest);
+    }
+    if (path == '/model') {
+      if (widget.modelBytes == null) return _closeWith(request, HttpStatus.notFound);
+      return _serveModelBytes(request);
     }
     final asset = '${Model3mfViewerPage._assetDir}/${path.substring(1)}';
     try {
@@ -113,6 +154,22 @@ class _Model3mfViewerPageState extends State<Model3mfViewerPage> {
     } on FlutterError {
       return _closeWith(request, HttpStatus.notFound);
     }
+  }
+
+  /// The in-memory model: read once (a failed read answers 503, and the next
+  /// request retries instead of caching the failure).
+  Future<void> _serveModelBytes(HttpRequest request) async {
+    final cached = _modelData;
+    if (cached == null) {
+      try {
+        _modelData = await widget.modelBytes!();
+      } catch (_) {
+        return _closeWith(request, HttpStatus.serviceUnavailable);
+      }
+    }
+    request.response.headers.contentType = ContentType.binary;
+    request.response.add(_modelData!);
+    await request.response.close();
   }
 
   void _closeWith(HttpRequest request, int status) {
@@ -145,7 +202,8 @@ class _Model3mfViewerPageState extends State<Model3mfViewerPage> {
     switch (map['event']) {
       case 'ready':
         _viewerReady = true;
-        if (widget.assetPath != Model3mfViewerPage.sampleAssetPath) _pushModel(widget.assetPath);
+        final target = widget._pushTarget;
+        if (target != null) _pushModel(target);
       case 'loaded':
         final triangles = map['triangles'];
         final parts = map['parts'];
@@ -174,9 +232,11 @@ class _Model3mfViewerPageState extends State<Model3mfViewerPage> {
 
   /// `loadModel` fetches relative to viewer.html, so a Flutter asset path
   /// like `assets/model3d/foo.3mf` must become `./foo.3mf` (or `../…` for
-  /// assets elsewhere) or the fetch 404s behind the asset origin.
-  void _pushModel(String assetPath) {
-    _controller.runJavaScript('loadModel(${jsonEncode(_relativeToViewer(assetPath))})');
+  /// assets elsewhere) or the fetch 404s behind the asset origin. The
+  /// in-memory model rides its own absolute `/model` route instead.
+  void _pushModel(String target) {
+    final url = widget.modelBytes != null ? '/model' : _relativeToViewer(target);
+    _controller.runJavaScript('loadModel(${jsonEncode(url)})');
   }
 
   String _relativeToViewer(String assetPath) {
@@ -205,7 +265,7 @@ class _Model3mfViewerPageState extends State<Model3mfViewerPage> {
   Widget build(BuildContext context) {
     final l10n = context.l10n;
     return Scaffold(
-      appBar: AppBar(title: Text(widget.title ?? l10n.model3dTitle)),
+      appBar: AppBar(title: Text(widget.title ?? widget.modelName ?? l10n.model3dTitle)),
       body: Stack(
         children: [
           WebViewWidget(controller: _controller),
@@ -253,4 +313,32 @@ class _Model3mfViewerPageState extends State<Model3mfViewerPage> {
       ),
     );
   }
+}
+
+/// Whether [name] names a 3D model file the built-in viewer can show
+/// (extension only — bytes may still turn out to be garbage).
+bool isModel3dName(String name) {
+  final dot = name.lastIndexOf('.');
+  if (dot <= 0) return false;
+  return switch (name.substring(dot + 1).toLowerCase()) {
+    'stl' || '3mf' || 'glb' || 'gltf' => true,
+    _ => false,
+  };
+}
+
+/// Opens an in-memory model file in the built-in 3D viewer.
+Future<void> openModel3dBytes(
+  BuildContext context, {
+  required String name,
+  required Uint8List bytes,
+}) {
+  return Navigator.of(context).push(
+    MaterialPageRoute<void>(
+      builder: (_) => Model3mfViewerPage.bytes(
+        modelName: name,
+        modelBytes: () async => bytes,
+        title: name,
+      ),
+    ),
+  );
 }

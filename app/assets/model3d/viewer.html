@@ -1,9 +1,11 @@
 <!DOCTYPE html>
 <!--
-  3MF/GLB model viewer for the embedded WebView (lib/ui/model3d/), route A:
-  three.js + the official ThreeMFLoader and GLTFLoader, fully bundled
-  (no CDN, works offline). The loader is picked from the file extension:
+  3MF/STL/GLB model viewer for the embedded WebView (lib/ui/model3d/), route A:
+  three.js + the official ThreeMFLoader, STLLoader and GLTFLoader, fully
+  bundled (no CDN, works offline). The loader is picked from the file
+  extension:
   .3mf -> ThreeMFLoader (Z-up millimetres, rotated onto the Y-up scene),
+  .stl -> STLLoader (Z-up millimetres, same quarter-turn; binary + ASCII),
   .glb/.gltf -> GLTFLoader (Y-up by spec, loaded as-is).
   Reports load state back to Dart through the `ModelViewer` JavaScript channel:
     {"event":"ready"}
@@ -13,7 +15,7 @@
   loadModel('<path relative to this file>') after `ready` (the Dart side
   converts Flutter asset paths to viewer-relative ones before calling).
   Vendored code: three.js r187 (three.module.js + three.core.js),
-  OrbitControls.js, 3MFLoader.js, GLTFLoader.js, SkeletonUtils.js,
+  OrbitControls.js, 3MFLoader.js, STLLoader.js, GLTFLoader.js, SkeletonUtils.js,
   BufferGeometryUtils.js, fflate.module.js — see
   THIRD_PARTY_NOTICES.md and assets/licenses/.
 -->
@@ -35,6 +37,7 @@
 import * as THREE from 'three';
 import { OrbitControls } from './OrbitControls.js';
 import { ThreeMFLoader } from './3MFLoader.js';
+import { STLLoader } from './STLLoader.js';
 import { GLTFLoader } from './GLTFLoader.js';
 
 function post(msg) {
@@ -131,14 +134,33 @@ function fit(object, zUp) {
 
 function loadModel(url) {
   disposeModel();
-  // Pick the loader from the extension: 3MF (Z-up) vs glTF (Y-up, with the
-  // model under gltf.scene). Unknown extensions fall back to GLTFLoader.
-  const is3mf = url.split('?')[0].toLowerCase().endsWith('.3mf');
-  const loader = is3mf ? new ThreeMFLoader() : new GLTFLoader();
+  // Pick the loader from the extension: 3MF/STL are Z-up millimetres and get
+  // the quarter-turn onto the Y-up scene; glTF is Y-up (with the model under
+  // gltf.scene). Unknown extensions fall back to GLTFLoader.
+  const ext = (url.split('?')[0].toLowerCase().match(/\.([a-z0-9]+)$/) || ['', ''])[1];
+  const kind = ext === '3mf' ? '3mf' : ext === 'stl' ? 'stl' : 'gltf';
+  const loader = kind === '3mf' ? new ThreeMFLoader() : kind === 'stl' ? new STLLoader() : new GLTFLoader();
   loader.load(url, (result) => {
-    const object = is3mf ? result : (result.scene || result);
+    let object;
+    let zUp = false;
+    if (kind === '3mf') {
+      object = result;
+      zUp = true;
+    } else if (kind === 'stl') {
+      // STLLoader hands back a BufferGeometry (binary or ASCII); wrap it in a
+      // mesh. Binary "Magics" colour STLs carry vertex colours — keep them.
+      const material = new THREE.MeshStandardMaterial({ color: 0xb9c4cf, metalness: 0.1, roughness: 0.62, side: THREE.DoubleSide });
+      if (result.hasColors) {
+        material.vertexColors = true;
+        material.color.set(0xffffff);
+      }
+      object = new THREE.Mesh(result, material);
+      zUp = true;
+    } else {
+      object = result.scene || result;
+    }
     try {
-      const stats = fit(object, is3mf);
+      const stats = fit(object, zUp);
       post({ event: 'loaded', ...stats });
     } catch (e) {
       post({ event: 'error', message: '解析成功但布置失败: ' + e.message });
