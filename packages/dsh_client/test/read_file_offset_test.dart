@@ -31,14 +31,17 @@ class _Files {
             final range = (args['options'] as Map)['range'] as Map;
             final offset = range['offset'] as int;
             host.offsets.add(offset);
+            // Reads past the end of the file (speculative grid probes) answer
+            // empty, like a real Host clamping the range.
+            final start = offset.clamp(0, host.file.length);
             final end = (offset + 2).clamp(0, host.file.length);
-            final data = host.file.sublist(offset, end);
+            final data = host.file.sublist(start, end);
             value = {
               'absolutePath': '/synthetic/file',
               'bytes': host.file.length,
               'offset': offset,
               'data': data,
-              'eof': offset + data.length >= host.file.length,
+              'eof': end >= host.file.length,
               'version': 'v1',
             };
           } else {
@@ -80,7 +83,10 @@ void main() {
       onProgress: (received, _) => progress.add(received),
     );
     expect(await read, 8);
-    expect(host.offsets, [0, 2, 4, 6]);
+    // The ordered walk still touches offsets 0..6; the request grid adds
+    // speculative probes past the 8-byte file, capped by filePipelineWindows.
+    expect(host.offsets.toSet(), containsAll([0, 2, 4, 6]));
+    expect(host.offsets, hasLength(lessThanOrEqualTo(filePipelineWindows + 4)));
     expect(chunks, [
       [1, 2],
       [3, 4],
@@ -103,7 +109,8 @@ void main() {
       onProgress: (received, _) => progress.add(received),
     );
     expect(await read, 8);
-    expect(host.offsets, [4, 6]);
+    expect(host.offsets.toSet(), containsAll([4, 6]));
+    expect(host.offsets, hasLength(lessThanOrEqualTo(filePipelineWindows + 2)));
     expect(chunks, [
       [5, 6],
       [7, 8],
@@ -122,7 +129,8 @@ void main() {
       onChunk: chunks.add,
     );
     expect(await read, 8);
-    expect(host.offsets, [8]);
+    expect(host.offsets.toSet(), contains(8));
+    expect(host.offsets, hasLength(lessThanOrEqualTo(filePipelineWindows)));
     expect(chunks, isEmpty);
   });
 }

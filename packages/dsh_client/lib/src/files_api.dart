@@ -61,7 +61,13 @@ class DshFileWindow {
 }
 
 /// Byte window size for paged reads (the Host caps one window at 2 MiB).
-const int fileWindowBytes = 1024 * 1024;
+const int fileWindowBytes = 2 * 1024 * 1024;
+
+/// readBytes requests kept in flight while a read pages through a file: the
+/// first grid covers `filePipelineWindows × fileWindowBytes` (8 MiB) of
+/// lookahead, so one round trip of latency no longer sits between every two
+/// windows.
+const int filePipelineWindows = 4;
 
 extension DshFilesApi on DshClient {
   /// `workspaceFiles/stat`: [path] absolute or relative to the Session's
@@ -91,8 +97,10 @@ extension DshFilesApi on DshClient {
   bool get canReadFileBytes => carrier is DshHttpCarrier || supportsEndpoint('workspaceFiles/readBytes');
 
   /// Streams a file's bytes to [onChunk], in order; returns the byte count.
-  /// Each chunk is consumed before reporting progress or requesting the next
-  /// window. An asynchronous [onChunk] is awaited; its failure stops the read.
+  /// Up to [filePipelineWindows] windows are in flight at a time, but chunks
+  /// stay strictly ordered: each is consumed, and its progress reported,
+  /// before the next is delivered. An asynchronous [onChunk] is awaited; its
+  /// failure stops the read.
   ///
   /// [offset] resumes a read from a previously fetched prefix (a persisted
   /// `.part` of the same file version): windows are requested from there and
@@ -180,6 +188,20 @@ extension DshFilesApi on DshClient {
     );
   }
 
+  /// Reads a file's windows from [startOffset] with [filePipelineWindows]
+  /// readBytes requests in flight: window i asks for
+  /// `startOffset + i×fileWindowBytes` (the request grid), while answers are
+  /// delivered strictly in offset order — each chunk is awaited before the
+  /// next is handed out, and a full-length delivery frees its slot for one
+  /// more grid window. An eof or empty answer stops new requests and drains
+  /// what is still outstanding. A short answer without eof (a Host paging
+  /// smaller windows) breaks the grid strides: the speculative answers no
+  /// longer line up with the delivered prefix, so they are dropped unread and
+  /// a plain sequential loop finishes the file from the delivered offset —
+  /// under any answer pattern no byte is lost or repeated. Version pinning,
+  /// the [maxBytes] guard and progress match the sequential loop this
+  /// replaces; the first failure in offset order aborts the whole read and is
+  /// rethrown, with the remaining in-flight answers discarded, not delivered.
   Future<int> _readWindows(
     String sessionId,
     String path,
@@ -190,7 +212,95 @@ extension DshFilesApi on DshClient {
     String? expectedVersion, {
     int startOffset = 0,
   }) async {
-    var offset = startOffset;
+    var expected = expectedVersion;
+    var delivered = startOffset;
+    // In-flight answers by grid index; the window at index i asks for
+    // startOffset + i×fileWindowBytes and is delivered when its turn comes.
+    final inFlight = <int, Future<Object?>>{};
+    var issued = 0;
+    var delivering = 0;
+
+    Future<Object?> requestWindow(int index) => rpc.call('workspaceFiles/readBytes', {
+      'workspaceFileScopeId': sessionId,
+      'path': path,
+      'options': {
+        'range': {'offset': startOffset + index * fileWindowBytes, 'length': fileWindowBytes},
+      },
+    });
+
+    /// Settles every answer still in flight from [from] on, without
+    /// delivering it: a dropped speculative window's failure is not this
+    /// read's failure.
+    Future<void> drainInFlight(int from) async {
+      final dropped = [
+        for (final MapEntry(:key, :value) in inFlight.entries)
+          if (key >= from) value,
+      ];
+      inFlight.removeWhere((index, _) => index >= from);
+      for (final future in dropped) {
+        try {
+          await future;
+        } on Object {
+          // Discarded together with its answer.
+        }
+      }
+    }
+
+    /// Detaches the answers still in flight from [from] on: an abort rethrows
+    /// immediately instead of waiting on dropped speculative windows.
+    void dropInFlight(int from) {
+      for (final MapEntry(:key, :value) in inFlight.entries) {
+        if (key >= from) value.ignore();
+      }
+      inFlight.removeWhere((index, _) => index >= from);
+    }
+
+    try {
+      // Fill the pipeline: the first grid is pre-issued before any answer.
+      while (inFlight.length < filePipelineWindows) {
+        inFlight[issued] = requestWindow(issued);
+        issued += 1;
+      }
+      while (true) {
+        final value = asMapOrEmpty(await inFlight.remove(delivering)!);
+        delivering += 1;
+        final version = asString(value['version']);
+        if (version != null && version.isNotEmpty) {
+          if (expected != null && version != expected) {
+            throw DshRemoteException('workspace-file/changed', '"$path" changed while reading', {'path': path});
+          }
+          expected ??= version;
+        }
+        final data = _bytesOf(value['data']);
+        final end = delivered + data.length;
+        if (maxBytes != null && end > maxBytes) {
+          throw DshRemoteException('workspace-file/too-large', '"$path" exceeds $maxBytes bytes', {
+            'path': path,
+            'limit': maxBytes,
+          });
+        }
+        if (data.isNotEmpty) await onChunk(data);
+        delivered = end;
+        onProgress?.call(delivered, asInt(value['bytes']) ?? total);
+        if (value['eof'] == true || data.isEmpty) {
+          await drainInFlight(delivering);
+          return delivered;
+        }
+        if (data.length < fileWindowBytes) {
+          await drainInFlight(delivering);
+          break;
+        }
+        // The slot is free and the grid strides still line up.
+        inFlight[issued] = requestWindow(issued);
+        issued += 1;
+      }
+    } on Object {
+      dropInFlight(delivering);
+      rethrow;
+    }
+
+    // The grid strides broke (a short window mid-file): finish sequentially.
+    var offset = delivered;
     while (true) {
       final value = asMapOrEmpty(
         await rpc.call('workspaceFiles/readBytes', {
@@ -203,10 +313,10 @@ extension DshFilesApi on DshClient {
       );
       final version = asString(value['version']);
       if (version != null && version.isNotEmpty) {
-        if (expectedVersion != null && version != expectedVersion) {
+        if (expected != null && version != expected) {
           throw DshRemoteException('workspace-file/changed', '"$path" changed while reading', {'path': path});
         }
-        expectedVersion ??= version;
+        expected ??= version;
       }
       final data = _bytesOf(value['data']);
       offset += data.length;
