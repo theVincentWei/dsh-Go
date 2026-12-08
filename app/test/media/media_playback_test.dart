@@ -186,4 +186,31 @@ void main() {
     expect((stored![_key()]! as Map)['positionMs'], 2000);
     playback.dispose();
   });
+
+  test('屏幕常亮触发点音频与视频同链:播放/暂停/播完重播/关闭发同一串命令', () async {
+    SharedPreferences.setMockInitialValues({});
+    // play/pause/close 是原生 FLAG_KEEP_SCREEN_ON 的全部 Dart 侧触发点
+    // (播完由原生 completion 直接熄灭,不经 Dart);锁音频与视频发同一串命令。
+    Future<List<String>> session(_Video video, {String mime = 'audio/mpeg'}) async {
+      final playback = _playback(video, mime: mime)..open();
+      await Future<void>.delayed(const Duration(milliseconds: 30));
+      playback.togglePlay(); // 播放:常亮点亮
+      await Future<void>.delayed(const Duration(milliseconds: 30));
+      video.playing = false; // 原生播完(completion 后 isPlaying=false)
+      video.position = 5000;
+      playback.togglePlay(); // UI 按旧状态发 pause,poll 后感知播完停表
+      await Future<void>.delayed(const Duration(milliseconds: 30));
+      playback.togglePlay(); // 播完态再点:从 0 重来,常亮重新点亮
+      await Future<void>.delayed(const Duration(milliseconds: 30));
+      playback.dispose(); // 关闭:释放
+      await Future<void>.delayed(const Duration(milliseconds: 30));
+      return video.trace.where((step) => step != 'open').toList();
+    }
+
+    final audio = await session(_AudioVideo());
+    final video = await session(_Video(), mime: 'video/mp4');
+    final expected = ['play', 'pause', 'seek:0', 'play', 'close'];
+    expect(audio, expected, reason: '音频播放链与视频发出同一串常亮触发命令');
+    expect(video, expected, reason: '视频常亮触发链回归不变');
+  });
 }

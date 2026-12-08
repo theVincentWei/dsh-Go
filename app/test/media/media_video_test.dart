@@ -705,12 +705,15 @@ void main() {
     expect(find.byIcon(AppIcons.audio), findsOneWidget, reason: '音频形态给音符艺术位');
     expect(find.byType(Slider), findsOneWidget, reason: '同一条进度条');
     expect(find.byTooltip(appL10n.chatSaveToDownloads), findsOneWidget, reason: '音频存下载,不存相册');
-    // 双击照常播放/暂停。
+    // 双击照常播放/暂停:play/pause 是原生屏幕常亮的触发点,音频与视频同链。
     await _doubleTapAudio(tester);
     expect(video.plays, 1);
+    await _doubleTapAudio(tester);
+    expect(video.pauses, 1, reason: '暂停即释放常亮(原生 pause 触发点)');
     await tester.pump(const Duration(milliseconds: 350));
     await tester.pumpWidget(const SizedBox.shrink());
     await tester.pump();
+    expect(video.closes, 1, reason: '关页释放常亮(原生 close 触发点)');
   });
 
   testWidgets('audio-only drag seeks without pulling frame previews', (tester) async {

@@ -145,7 +145,7 @@ class MediaVideoHandle {
   final int height;
   final int durationMs;
 
-  /// 没有视频轨(纯音频):画面层走音频形态,不渲染纹理、不锁屏。
+  /// 没有视频轨(纯音频):画面层走音频形态,不渲染纹理;屏幕常亮与视频一致。
   final bool audioOnly;
   double get aspectRatio => width > 0 && height > 0 ? width / height : 16 / 9;
 }

@@ -231,10 +231,10 @@ class MediaVideoPlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallH
     }
     private fun closeAll() { clips.keys.toList().forEach { close(it) }; abandonFocus() }
 
-    /** 播放中屏幕常亮:窗口级 FLAG_KEEP_SCREEN_ON,前台有效、暂停即灭,不需要任何权限。纯音频不锁屏。 */
+    /** 播放中屏幕常亮,音频与视频一视同仁:窗口级 FLAG_KEEP_SCREEN_ON,前台有效、暂停即灭,不需要任何权限。 */
     private fun updateKeepScreenOn() {
         val on = clips.values.any { clip ->
-            !clip.audioOnly && clip.prepared && runCatching { clip.player.isPlaying }.getOrDefault(false)
+            clip.prepared && runCatching { clip.player.isPlaying }.getOrDefault(false)
         }
         if (on == keepScreenOn) return
         keepScreenOn = on
