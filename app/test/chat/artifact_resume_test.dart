@@ -15,24 +15,21 @@ import 'package:flutter_test/flutter_test.dart';
 
 const _artifact = Artifact(path: '/home/me/a.png', origin: ArtifactOrigin.linked, turn: 1);
 
-/// 每个窗口的结局按序出队;offset 由载体现场记录,供续传断言。
+/// 每个窗口请求登记进待结算表,由用例显式 settle(手动完成模式)。dsh_client
+/// 的 4 路流水线(ed24ac497)会预发 4 窗,脚本队列会被掏空 RangeError,已弃用。
 class _Carrier extends DshCarrier {
   String version = 'v1';
   int? size = 16;
   final offsets = <int>[];
   final requests = <Completer<RpcResult>>[];
-  final entered = <Completer<void>>[];
 
   /// 等到第 [calls] 次 readBytes 请求出现(每窗口一次)。
   Future<void> waited(int calls) async {
-    for (var i = 0; i < 200 && entered.length < calls; i++) {
+    for (var i = 0; i < 200 && requests.length < calls; i++) {
       await Future<void>.delayed(const Duration(milliseconds: 5));
     }
-    if (entered.length < calls) fail('carrier 只收到 ${entered.length}/$calls 次 readBytes');
+    if (requests.length < calls) fail('carrier 只收到 ${requests.length}/$calls 次 readBytes');
   }
-
-  final _script = <QueueItem>[];
-  void enqueue(QueueItem item) => _script.add(item);
 
   @override
   String get kind => 'memory';
@@ -42,19 +39,42 @@ class _Carrier extends DshCarrier {
   @override
   Future<RpcResult> call(String endpoint, Map<String, Object?> args, {Duration? timeout}) async {
     if (endpoint == 'workspaceFiles/stat') {
-      return RpcOk({'absolutePath': args['path'], 'version': version, 'bytes': size});
+      return RpcOk({'absolutePath': _artifact.path, 'version': version, 'bytes': size});
     }
     if (endpoint == 'workspaceFiles/readBytes') {
       final range = (args['options'] as Map)['range'] as Map;
-      final offset = range['offset'] as int;
-      offsets.add(offset);
-      final item = _script.removeAt(0);
-      final entered = Completer<void>();
-      this.entered.add(entered);
-      entered.complete();
-      return item.complete(offset, size!);
+      offsets.add(range['offset'] as int);
+      final request = Completer<RpcResult>();
+      requests.add(request);
+      return request.future;
     }
     return const RpcError(DshRemoteException('gateway/not-found', 'missing'));
+  }
+
+  void succeed(int index, {List<int> bytes = _windowBytes, String responseVersion = 'v1', bool eof = true}) {
+    requests[index].complete(
+      RpcOk({
+        'absolutePath': _artifact.path,
+        'version': responseVersion,
+        'bytes': bytes.length,
+        'offset': 0,
+        'data': bytes,
+        'eof': eof,
+      }),
+    );
+  }
+
+  /// 第 [index] 个窗口以网络断开失败。
+  void closeWindow(int index) {
+    requests[index].completeError(const DshClosedException('carrier closed'));
+  }
+
+  /// 用 eof 空应答补完成 [from] 号起的在途窗口:排干只等完成、丢弃应答,
+  /// 但不补完成成功路径会永远挂在 drain 上。
+  void settleSpeculative(int from) {
+    for (var i = from; i < requests.length; i++) {
+      if (!requests[i].isCompleted) succeed(i, bytes: const [], eof: true);
+    }
   }
 
   @override
@@ -63,46 +83,7 @@ class _Carrier extends DshCarrier {
   Future<void> close() async {}
 }
 
-sealed class QueueItem {
-  const QueueItem();
-
-  Future<RpcResult> complete(int offset, int total);
-}
-
-class Ok extends QueueItem {
-  // ignore: prefer_initializing_formals
-  Ok(this.bytes, {this.version = 'v1', this.eof = true, Completer<void>? hold}) : _hold = hold;
-  final List<int> bytes;
-  final String version;
-  final bool eof;
-  final Completer<void>? _hold;
-
-  @override
-  Future<RpcResult> complete(int offset, int total) {
-    if (_hold != null) return _hold.future.then((_) => _respond(offset, total));
-    return Future.value(_respond(offset, total));
-  }
-
-  RpcOk _respond(int offset, int total) {
-    return RpcOk({
-      'absolutePath': _artifact.path,
-      'version': version,
-      'bytes': total,
-      'offset': offset,
-      'data': bytes,
-      'eof': eof,
-    });
-  }
-}
-
-class Closed extends QueueItem {
-  const Closed();
-
-  @override
-  Future<RpcResult> complete(int offset, int total) {
-    return Future.error(const DshClosedException('carrier closed'));
-  }
-}
+const _windowBytes = [1, 2, 3, 4, 5, 6, 7, 8];
 
 class _Rig {
   _Rig(this.cache) {
@@ -115,6 +96,8 @@ class _Rig {
       channel: const FilesChannel(),
       cacheRoot: () async => cache,
       tasks: tasks,
+      // 关掉 App 层自动退避重试:失败类用例自己驱动重试,断言失败即时浮出。
+      retryDelays: const [],
     );
   }
 
@@ -172,23 +155,28 @@ void main() {
   });
 
   test('网络失败留下分片,重试从分片长度续传', () async {
-    rig.carrier
-      ..enqueue(Ok(rig.windowBytes, eof: false))
-      ..enqueue(Closed())
-      ..enqueue(Ok([9, 10, 11, 12, 13, 14, 15, 16], eof: true));
-
     final first = _observed(rig.files.materialize('s', _artifact));
-    await rig.carrier.waited(2); // 第二个窗口已发出
+    await rig.carrier.waited(4); // 第一次尝试:4 窗预发
+    rig.carrier.succeed(0, bytes: rig.windowBytes, eof: false); // 8 字节短窗交付
+    rig.carrier.settleSpeculative(1); // 排干预发窗,顺序兜底接着读
+    await rig.carrier.waited(5);
+    rig.carrier.closeWindow(4); // 兜底请求断开 → 第一次尝试失败
     expect(await first, isA<DshClosedException>());
 
     expect(rig.part.existsSync(), isTrue, reason: '失败保留分片');
     expect(rig.part.lengthSync(), 8, reason: '第一个窗口的 8 字节留在分片里');
     expect(rig.partVersion.readAsStringSync(), 'v1');
-    expect(rig.carrier.offsets, [0, 8], reason: '第一次尝试:0 起、每窗 8 字节');
+    expect(rig.carrier.offsets.first, 0, reason: '第一次尝试从 0 起');
+    expect(rig.carrier.offsets[4], 8, reason: '兜底循环从已交付的 8 字节处继续');
 
-    final file = await rig.files.materialize('s', _artifact);
+    final retry = rig.files.materialize('s', _artifact);
+    await rig.carrier.waited(9); // 第二次尝试:4 窗预发(requests 5..8)
+    rig.carrier.succeed(5, bytes: [9, 10, 11, 12, 13, 14, 15, 16]);
+    rig.carrier.settleSpeculative(6);
+    final file = await retry;
     expect(file.path, rig.target.path);
-    expect(rig.carrier.offsets, [0, 8, 8], reason: '第二次尝试从分片长度 8 续传');
+    expect(rig.carrier.offsets[5], 8, reason: '第二次尝试从分片长度 8 续传');
+    expect(rig.carrier.offsets, hasLength(9), reason: '两次尝试:5+4 窗,没有重复请求已交付字节');
 
     expect(rig.target.readAsBytesSync(), [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]);
     expect(rig.part.existsSync(), isFalse, reason: '发布后分片改名,不再存在');
@@ -197,26 +185,30 @@ void main() {
   });
 
   test('取消保留分片:横条取消后任务出列,重试续传完整文件', () async {
-    final hold = Completer<void>();
-    rig.carrier
-      ..enqueue(Ok(rig.windowBytes, eof: false))
-      ..enqueue(Ok([5, 6, 7, 8], eof: false, hold: hold))
-      ..enqueue(Ok([9, 10, 11, 12, 13, 14, 15, 16], eof: true));
-
     final downloading = rig.files.materialize('s', _artifact, taskLabel: 'a.png');
-    await rig.carrier.waited(2);
+    await rig.carrier.waited(4); // 4 窗预发
+    rig.carrier.succeed(0, bytes: rig.windowBytes, eof: false); // 8 字节短窗交付
+    rig.carrier.settleSpeculative(1); // 排干预发窗,顺序兜底接着读
+    await rig.carrier.waited(5); // 兜底窗扣住不 settle,相当于旧脚本里的 hold
     await _until(() => rig.part.existsSync() && rig.part.lengthSync() == 8);
 
     expect(rig.container.read(downloadTasksProvider), hasLength(1));
     rig.container.read(downloadTasksProvider).single.cancel();
-    hold.complete();
+    rig.carrier.succeed(4, bytes: [5, 6, 7, 8], eof: false); // 应答到达,onChunk 检查取消
     expect(await _observed(downloading), isA<ArtifactCancelled>());
     expect(rig.container.read(downloadTasksProvider), isEmpty, reason: '取消的任务出列');
     expect(rig.part.lengthSync(), 8, reason: '取消同样保留分片');
 
-    final resumed = await rig.files.materialize('s', _artifact);
-    expect(resumed.path, rig.target.path);
-    expect(rig.carrier.offsets, [0, 8, 8], reason: '续传:0 起跑过一次,重试从 8 开始');
+    final resumed = rig.files.materialize('s', _artifact);
+    await rig.carrier.waited(9); // 续传 attempt:4 窗预发(requests 5..8)
+    rig.carrier.succeed(5, bytes: [9, 10, 11, 12, 13, 14, 15, 16]);
+    rig.carrier.settleSpeculative(6);
+    final file = await resumed;
+    expect(file.path, rig.target.path);
+    expect(rig.carrier.offsets.first, 0, reason: '第一次尝试从 0 起');
+    expect(rig.carrier.offsets[4], 8, reason: '兜底从已交付的 8 字节处继续');
+    expect(rig.carrier.offsets[5], 8, reason: '续传:重试从分片长度 8 开始');
+    expect(rig.carrier.offsets, hasLength(9), reason: '两次尝试:5+4 窗');
     expect(rig.target.lengthSync(), 16);
     expect(rig.part.existsSync(), isFalse);
   });
@@ -254,35 +246,45 @@ void main() {
   });
 
   test('同一文件的并发调用只跑一份,后来者等缓存', () async {
-    rig.carrier
-      ..enqueue(Ok(rig.windowBytes, eof: false))
-      ..enqueue(Ok([5, 6, 7, 8], eof: true));
-
     final first = rig.files.materialize('s', _artifact);
     final second = rig.files.materialize('s', _artifact);
+    await rig.carrier.waited(4); // 一次 attempt:4 窗预发
+    rig.carrier.succeed(0, bytes: rig.windowBytes, eof: false);
+    rig.carrier.settleSpeculative(1);
+    await rig.carrier.waited(5);
+    rig.carrier.succeed(4, bytes: [5, 6, 7, 8]);
     final a = await first;
     final b = await second;
     expect(a.path, b.path);
-    expect(rig.carrier.offsets, [0, 8], reason: '只发生一轮窗口读取');
-    expect(rig.carrier.entered, hasLength(2));
+    expect(rig.carrier.offsets.first, 0, reason: '从 0 起');
+    expect(rig.carrier.offsets, hasLength(5), reason: '只发生一轮 attempt:4 窗预发 + 1 窗兜底');
   });
 
   test('Host 端文件版本变更后,旧分片作废从头再来', () async {
-    rig.carrier.enqueue(Ok(rig.windowBytes, eof: false));
-    rig.carrier.enqueue(const Closed());
+    final first = _observed(rig.files.materialize('s', _artifact));
+    await rig.carrier.waited(4); // 第一次尝试:4 窗预发
+    rig.carrier.succeed(0, bytes: rig.windowBytes, eof: false);
+    rig.carrier.settleSpeculative(1);
+    await rig.carrier.waited(5);
+    rig.carrier.closeWindow(4); // 兜底请求断开 → 第一次尝试失败
 
-    expect(await _observed(rig.files.materialize('s', _artifact)), isA<DshClosedException>());
+    expect(await first, isA<DshClosedException>());
     expect(rig.part.existsSync(), isTrue);
     expect(rig.partVersion.readAsStringSync(), 'v1');
 
     // 第二次 attempt 之前:Host 报告了新版本(内容也变了、变短了)。
     rig.carrier.version = 'v2';
     rig.carrier.size = 8;
-    rig.carrier.enqueue(Ok([21, 22, 23, 24, 25, 26, 27, 28], version: 'v2', eof: true));
+    final retry = rig.files.materialize('s', _artifact);
+    await rig.carrier.waited(9); // 第二次尝试:4 窗预发(requests 5..8)
+    rig.carrier.succeed(5, bytes: [21, 22, 23, 24, 25, 26, 27, 28], responseVersion: 'v2');
+    rig.carrier.settleSpeculative(6);
 
-    final file = await rig.files.materialize('s', _artifact);
+    final file = await retry;
     expect(file.path, rig.target.path);
-    expect(rig.carrier.offsets, [0, 8, 0], reason: '版本对不上:分片作废,从 0 重来');
+    expect(rig.carrier.offsets.first, 0, reason: '第一次尝试从 0 起');
+    expect(rig.carrier.offsets[4], 8, reason: '兜底从已交付的 8 字节处继续');
+    expect(rig.carrier.offsets[5], 0, reason: '版本对不上:分片作废,从 0 重来');
     expect(rig.target.readAsBytesSync(), [21, 22, 23, 24, 25, 26, 27, 28]);
     expect(rig.part.existsSync(), isFalse);
   });

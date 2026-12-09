@@ -423,7 +423,10 @@ void main() {
       expect(first.path, endsWith('/a.png'));
       expect(first.readAsBytesSync(), [1, 2, 3]);
       expect(progress.last, 1.0);
-      expect(carrier.calls, ['workspaceFiles/stat', 'workspaceFiles/stat', 'workspaceFiles/readBytes']);
+      // 一次下载 = 两次 stat + 一个 4 窗流水线 attempt(旧顺序读是 1 次 readBytes)。
+      expect(carrier.calls.take(2), ['workspaceFiles/stat', 'workspaceFiles/stat']);
+      expect(carrier.calls.skip(2), everyElement('workspaceFiles/readBytes'));
+      expect(carrier.calls, hasLength(2 + filePipelineWindows), reason: 'one pipelined download attempt');
 
       carrier.calls.clear();
       final again = await files.materialize('s1', image);
