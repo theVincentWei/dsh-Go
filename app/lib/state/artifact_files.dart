@@ -23,6 +23,10 @@ const maxRemoteArtifactBytes = 300 * 1024 * 1024;
 /// Largest remote image fetched just to draw a thumbnail.
 const maxThumbnailBytes = 8 * 1024 * 1024;
 
+/// 下载自动重试的退避间隔:首次失败后 2s、再失败后 8s。Wi-Fi 闪断/间歇
+/// 丢包常在秒级恢复,.part 断点续传让每次重试只补缺口。
+const List<Duration> artifactRetryDelays = [Duration(seconds: 2), Duration(seconds: 8)];
+
 /// 为什么一个下载被取消:调用方(卡片/全局条)静默处理,不当作失败。
 class ArtifactCancelled implements Exception {
   const ArtifactCancelled();
@@ -76,6 +80,7 @@ class ArtifactFiles {
     this.tasks,
     Future<void> Function(ShareParams params)? share,
     Future<Directory> Function()? cacheRoot,
+    this.retryDelays = artifactRetryDelays,
   }) : _share = share ?? _systemShare,
        _cacheRoot = cacheRoot ?? getTemporaryDirectory;
 
@@ -84,6 +89,9 @@ class ArtifactFiles {
   final DownloadTasksController? tasks;
   final Future<void> Function(ShareParams params) _share;
   final Future<Directory> Function() _cacheRoot;
+
+  /// 一次下载失败后的重试退避间隔;取长度决定重试次数(默认 2 次)。
+  final List<Duration> retryDelays;
 
   /// 同一文件的并发下载(用户点击 + 缩略图 + 预览)只跑一份:后来的调用者
   /// 等第一份完成,然后直接命中缓存。
@@ -157,13 +165,39 @@ class ArtifactFiles {
     final key = _fnv('${conn.hostId ?? conn.label}\n$sessionId\n${artifact.path}');
     final inflight = _inFlight[key];
     if (inflight != null) {
-      // 等待者共享第一份的结果;首份失败时自行重试(续传让代价很小)。
-      Future<File> retry(Object _, StackTrace _) => materialize(sessionId, artifact, onProgress: onProgress, maxBytes: maxBytes);
-      return inflight.then((_) => materialize(sessionId, artifact, onProgress: onProgress, maxBytes: maxBytes), onError: retry);
+      // 等待者共享第一份的最终结果(含自动重试):重试窗口内同目标调用
+      // 等到同一份,不重复下载。
+      return inflight;
     }
-    final future = _materializeRemote(sessionId, artifact, key, maxBytes, onProgress, taskLabel);
+    final future = _materializeRemoteWithRetry(sessionId, artifact, key, maxBytes, onProgress, taskLabel);
     _inFlight[key] = future;
     return future.whenComplete(() => _inFlight.remove(key));
+  }
+
+  /// 一次远程下载 = 最多 1 + [retryDelays.length] 次 attempt(默认 3 次,
+  /// 退避 2s、8s):取消(ArtifactCancelled)是用户意图,绝不重试;其余失败
+  /// 退避后重试,.part 断点续传由 [_materializeRemote] 自己处理。重试全程
+  /// 都是同一份 inflight future,等待者拿到同一最终结果。
+  Future<File> _materializeRemoteWithRetry(
+    String sessionId,
+    Artifact artifact,
+    String key,
+    int maxBytes,
+    void Function(double? progress)? onProgress,
+    String? taskLabel,
+  ) async {
+    var attempt = 0;
+    while (true) {
+      try {
+        return await _materializeRemote(sessionId, artifact, key, maxBytes, onProgress, taskLabel);
+      } on ArtifactCancelled {
+        rethrow;
+      } on Object {
+        if (attempt >= retryDelays.length) rethrow;
+        await Future<void>.delayed(retryDelays[attempt]);
+        attempt += 1;
+      }
+    }
   }
 
   /// The cached remote copy when it matches the Host's current version —

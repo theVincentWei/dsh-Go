@@ -122,7 +122,9 @@ class SshHostLink implements HostLink {
     Backoff? backoff,
     this.remoteEnvironment = const {},
     this.keepAliveInterval = const Duration(seconds: 15),
-    this.keepAliveTimeout = const Duration(seconds: 10),
+    // 20s(原 10s):Wi-Fi 闪断下 keepalive 迟到几秒不再计入 miss,误杀需
+    // 两次连续 ≥20s 完全无响应;真死最坏 ~45s,重连自动进行。
+    this.keepAliveTimeout = const Duration(seconds: 20),
     this.tunnelProbeTimeout = const Duration(seconds: 10),
     this.appHubReprobeInterval = const Duration(seconds: 45),
     this.retryFirstOpen = true,
