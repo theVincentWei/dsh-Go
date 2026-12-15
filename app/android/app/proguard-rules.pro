@@ -29,3 +29,13 @@
 # 路径。验证包先宽 keep 全保 com.didi.dimina.**(含原 bean keep 的parcel
 # 语义);判别成立后正式包再收窄到实际反射面。
 -keep class com.didi.dimina.** { *; }
+
+# ML Kit 组件注册 keep(2026-12-15 用户手机实锤:v1.0.1 demo 报
+# 「dshObjDetect:fail MlKitContext has not been initialized」)——ML Kit 的
+# 组件注册类(DefaultObjectsRegistrar 等)经 manifest meta-data 字符串反射
+# Class.forName 加载,R8 混淆改名后 forName 失败 → MlKitContext 初始化静默
+# 失败 → objdetect 全线不可用;live 链未 catch 原生异常,同根因解释实时识别
+# 进程崩。验证包宽 keep,判别后按实际 Registrar 面收窄。
+-keep class com.google.mlkit.** { *; }
+-keep class com.google.firebase.components.** { *; }
+-keep class com.google.firebase.** { *; }
