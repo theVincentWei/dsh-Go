@@ -32,6 +32,7 @@ const Set<String> harnessRemoteAllowlist = {
   'credentials/unset',
   'directoryPicker/list',
   'fileReferences/list',
+  'hostFiles/list',
   'goals/clear',
   'goals/complete',
   'goals/create',
