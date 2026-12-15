@@ -73,9 +73,13 @@ class SSHAlgorithms {
       SSHHostkeyType.ecdsa256,
     ],
     this.cipher = const [
+      // ChaCha20-Poly1305 优先(2026-12-16 第五轮):纯 Dart 实现下
+      // AES-256-GCM 解密 256KiB ≈ 190ms(1.4 MiB/s,pointycastle AES 查表+
+      // 逐字节 GCM),16 窗流水线被解密串行化成 3.1s 锯齿;ChaCha 是纯算术
+      // 运算,同负载 4.8ms(53.7 MiB/s),快 42 倍。OpenSSH 10.x 服务端均支持。
+      SSHCipherType.chacha20poly1305,
       SSHCipherType.aes256gcm,
       SSHCipherType.aes128gcm,
-      SSHCipherType.chacha20poly1305,
       SSHCipherType.aes256ctr,
       SSHCipherType.aes128ctr,
     ],

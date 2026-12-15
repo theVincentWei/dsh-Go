@@ -151,9 +151,11 @@ void main() {
     expect(
         algorithms.cipher,
         equals([
+          // ChaCha 优先(2026-12-16 第五轮):纯 Dart AES-GCM 1.4 MiB/s vs
+          // ChaCha 53.7 MiB/s,快 42 倍,治下载吞吐锯齿(见 round5-diagnosis)。
+          SSHCipherType.chacha20poly1305,
           SSHCipherType.aes256gcm,
           SSHCipherType.aes128gcm,
-          SSHCipherType.chacha20poly1305,
           SSHCipherType.aes256ctr,
           SSHCipherType.aes128ctr,
         ]));
