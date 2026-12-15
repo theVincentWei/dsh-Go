@@ -344,10 +344,16 @@
             android:name="flutterEmbedding"
             android:value="2" />
         <!-- Initialized on demand by Remote pairing or an admitted local OCR call, never at app startup. -->
+        <!-- 2026-12-15: remove 永久撤销（Lead 拍板）——MlKitInitProvider 被剔除致 MlKitContext
+             永不初始化，dshObjDetect（第三消费者，无懒加载钩子）photo/live 一调即 fail（用户手机
+             +214 仿真器双实锤）。provider 自动初始化成本为毫秒级组件注册，远小于自造懒加载钩子；
+             原懒初始化优化若立项，应做容器侧按需钩子，而非恢复本 remove。 -->
+        <!--
         <provider
             android:name="com.google.mlkit.common.internal.MlKitInitProvider"
             android:authorities="${applicationId}.mlkitinitprovider"
             tools:node="remove" />
+        -->
     </application>
     <!-- Required to query activities that can process text, see:
          https://developer.android.com/training/package-visibility and
