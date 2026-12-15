@@ -49,6 +49,10 @@ class _MemoryCarrier extends DshCarrier {
 }
 
 class _MemoryLink implements DshMuxLink {
+  // mux 的 WS 节流仅 WebSocket 链需要;tunnel/假件链自带健康判定,空实现。
+  @override
+  void setPingInterval(Duration interval) {}
+
   _MemoryLink(this.carrier);
 
   final _MemoryCarrier carrier;

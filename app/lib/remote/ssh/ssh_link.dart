@@ -564,6 +564,14 @@ class SshHostLink implements HostLink {
       return true;
     }
     _missedPings++;
+    // 4 路流水线(2026-12-10)后下载窗口全走 mux RPC:在途 8MiB 字节把 keepalive
+    // 回复排在同一 SSH transport 队列尾,丢包降速期排队可达数十秒——ping 超时
+    // ≠死链。mux 有在途工作时本次 miss 不累计,防误拆活链;真死仍由 transport
+    // done(SshTunnelLost)与 mux WS 无 pong 判死兜底,不会漏判永久断链。
+    if (_client?.mux.hasInFlightWork ?? false) {
+      _missedPings = 0;
+      return false;
+    }
     if (_missedPings >= 2) {
       _lost(
         HostLinkError(

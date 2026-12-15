@@ -75,6 +75,10 @@ class _Carrier extends DshCarrier {
 }
 
 class _Link implements DshMuxLink {
+  // mux 的 WS 节流仅 WebSocket 链需要;tunnel/假件链自带健康判定,空实现。
+  @override
+  void setPingInterval(Duration interval) {}
+
   _Link(this.host, this.clientId);
   final _Host host;
   final String clientId;

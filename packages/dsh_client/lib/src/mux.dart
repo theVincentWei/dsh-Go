@@ -78,6 +78,7 @@ class MuxOptions {
   const MuxOptions({
     this.readyTimeout = const Duration(seconds: 15),
     this.pingInterval = const Duration(seconds: 15),
+    this.busyPingInterval = const Duration(seconds: 45),
     this.retryCaps = const [
       Duration(milliseconds: 500),
       Duration(seconds: 1),
@@ -96,6 +97,15 @@ class MuxOptions {
   /// detection). Used by WebSocket carriers; tunnel carriers run their own
   /// health checks.
   final Duration pingInterval;
+
+  /// Widened [pingInterval] while logical streams are in flight (2026-12-15
+  /// download-disconnect fix): with the 4-window pipelines every pong queues
+  /// behind megabytes of in-flight window data on the same lossy SSH tunnel,
+  /// and dart:io closes the socket the moment one ping goes unanswered —
+  /// killing live links mid-download. 45 s rides out an 8 MiB pipeline on a
+  /// link degraded to ~0.2 MB/s; idle links keep [pingInterval] so genuine
+  /// dead-link detection stays fast.
+  final Duration busyPingInterval;
 
   /// Backoff caps per attempt (50-100 % jitter), the last one repeats; same
   /// schedule as the official web client.
@@ -154,6 +164,19 @@ class DshMux {
 
   /// Fires on every new ready generation: reopen your logical streams.
   Stream<MuxGeneration> get generations => _generations.stream;
+
+  /// Whether RPC streams are open or pending on the current link. The app's
+  /// SSH keepalive consults this before counting a missed ping: slow (queued
+  /// behind in-flight download windows) is not dead (2026-12-15 fix).
+  bool get hasInFlightWork => _streams.isNotEmpty || _pendingOpens.isNotEmpty;
+
+  /// Applies the busy/idle ping cadence to the current link (no-op when the
+  /// link does not implement it). Called wherever in-flight membership flips.
+  void _applyLinkPingThrottle() {
+    final link = _link;
+    if (link == null) return;
+    link.setPingInterval(hasInFlightWork ? options.busyPingInterval : options.pingInterval);
+  }
   MuxGeneration? get generation => _state == DshConnectionState.connected ? _generation : null;
 
   /// Number of the last accepted ready on this mux, or 0 before its first.
@@ -222,6 +245,7 @@ class DshMux {
       _sendOpen(link, stream);
     } else {
       _pendingOpens.add(stream);
+      _applyLinkPingThrottle();
       _running = true;
       _ensureConnecting();
     }
@@ -425,6 +449,7 @@ class DshMux {
     _pendingRequests.clear();
     final streams = [..._streams.values];
     _streams.clear();
+    _applyLinkPingThrottle();
     for (final stream in streams) {
       stream._fail(failure);
     }
@@ -471,6 +496,7 @@ class DshMux {
   void _sendOpen(DshMuxLink link, MuxStream stream) {
     stream._carrier = link;
     _streams[stream.streamId] = stream;
+    _applyLinkPingThrottle();
     _trace({'type': 'open', 'streamId': stream.streamId, 'endpoint': stream.endpoint, 'payload': stream._payload});
     link.open(stream.streamId, stream.endpoint, stream._payload);
     stream._opened = true;
@@ -542,6 +568,7 @@ class MuxStream {
     _cancelled = true;
     _mux._pendingOpens.remove(this);
     _mux._streams.remove(streamId);
+    _mux._applyLinkPingThrottle();
     final link = _carrier;
     if (_opened && _mux._isLive(link)) {
       _mux._traceOut({'type': 'cancel', 'streamId': streamId});
@@ -573,10 +600,12 @@ class MuxStream {
       case 'end':
         _terminal = true;
         _mux._streams.remove(streamId);
+        _mux._applyLinkPingThrottle();
         unawaited(_controller.close());
       case 'error':
         _terminal = true;
         _mux._streams.remove(streamId);
+        _mux._applyLinkPingThrottle();
         _controller.addError(DshRemoteException.fromJson(frame['error']));
         unawaited(_controller.close());
     }
