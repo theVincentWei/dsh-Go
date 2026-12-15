@@ -507,6 +507,29 @@ void main() {
     expect(l.status.isConnected, isTrue);
   });
 
+  test('keepalive misses with in-flight mux work never kill the link (2026-12-15 download fix)', () async {
+    final l = link();
+    await l.open();
+    final client = connector.clients.last;
+    // 4 路下载窗口的等价物:一个还没送达的 RPC 流(mux 指向死端口,流停在
+    // _pendingOpens)——在途字节把 keepalive 回复排在 SSH transport 队列尾,
+    // ping 超时≠死链,不得计 miss 拆活链。
+    final stream = client.mux.open('workspaceFiles/readBytes', {'path': 'x'});
+    expect(client.mux.hasInFlightWork, isTrue);
+    server.last.pingOk = false;
+    // 远超判死所需的两次连续 miss(interval/timeout 都是 20ms),链路必须原地不动。
+    await Future<void>.delayed(const Duration(milliseconds: 150));
+    expect(server.transports.length, 1, reason: '在途工作期不判死,不重建 transport');
+    expect(l.status.isConnected, isTrue);
+    // 对照:流取消(=下载结束)后,连续 miss 恢复判死并重连成功。
+    await stream.cancel();
+    expect(client.mux.hasInFlightWork, isFalse);
+    final reconnected = nextStatus(l, (s) => s.isConnected, what: '无在途后判死重连成功');
+    await reconnected;
+    expect(server.transports.length, greaterThanOrEqualTo(2), reason: '判死已拆旧链并重建');
+    expect(l.status.isConnected, isTrue);
+  });
+
   test('a network kick skips the backoff wait', () async {
     final kicks = StreamController<void>();
     final l = link(

@@ -91,20 +91,23 @@ void main() {
       expect(artifact.name, name);
       final first = await files.materialize('session', artifact);
       expect(await first.readAsBytes(), content, reason: 'version metadata must not overwrite content');
-      expect(reads, 1);
+      // 4 路流水线(dsh_client ed24ac497):一次下载 attempt 预发 4 窗,eof 后
+      // 排干在途应答。旧顺序读的往返计数 1 换成流水线窗口数;下面的关键
+      // 保证不变——缓存命中不新增窗口,版本变更恰好再多一次 attempt。
+      expect(reads, filePipelineWindows, reason: 'one pipelined download attempt');
       final hit = await files.materialize('session', artifact);
       expect(hit.path, first.path);
       expect(await hit.readAsBytes(), content);
-      expect(reads, 1, reason: 'unchanged version is a cache hit');
+      expect(reads, filePipelineWindows, reason: 'unchanged version is a cache hit');
       version = 'version-two';
       content = utf8.encode('new ordinary body two');
       final refreshed = await files.materialize('session', artifact);
       expect(await refreshed.readAsBytes(), content);
-      expect(reads, 2);
+      expect(reads, 2 * filePipelineWindows, reason: 'version refresh is exactly one more attempt');
       await files.open('session', artifact);
       expect(await files.saveToDownloads('session', artifact), 'Downloads/$name');
       expect(handedOff.map((call) => call.method), ['open', 'saveToDownloads']);
-      expect(reads, 2, reason: 'open and save reuse refreshed cache');
+      expect(reads, 2 * filePipelineWindows, reason: 'open and save reuse refreshed cache');
     });
   }
 }

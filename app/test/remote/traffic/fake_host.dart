@@ -607,6 +607,10 @@ class FakeTunnelCarrier extends DshCarrier {
 }
 
 class FakeHostLink implements DshMuxLink {
+  // mux 的 WS 节流仅 WebSocket 链需要;tunnel/假件链自带健康判定,空实现。
+  @override
+  void setPingInterval(Duration interval) {}
+
   FakeHostLink(this.host, this.carrier);
 
   final FakeHost host;

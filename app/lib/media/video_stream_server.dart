@@ -22,6 +22,11 @@ const int videoStreamWindowBytes = 1024 * 1024;
 /// RPC round-trips (remote tunnel) without starving the player's buffer.
 const int videoStreamPrefetchBytes = 12 * 1024 * 1024;
 
+/// 预取流水线的并发度:同时有多少个窗口在途。逐窗串行时每个窗口要吃满一次
+/// `workspaceFiles/readBytes` RPC 完整往返(SSH 隧道实测 ~0.3-1s),推进速度
+/// 只有 ~1-3MB/s,追不上播放头;K 路并发把往返重叠起来。
+const int videoStreamPrefetchConcurrency = 4;
+
 /// Cache ceiling per session: the moov atom plus the played-through tail
 /// stay warm for seeks backwards; distant windows fall off the front.
 const int videoStreamCacheBytes = 32 * 1024 * 1024;
@@ -401,21 +406,43 @@ class _StreamSession {
   }
 
   /// Pulls windows covering [absoluteEnd] ahead of the served range so the
-  /// next response is warm. Failures are quiet: the serving path retries the
-  /// window when the player's next range reaches for it.
+  /// next response is warm. Up to [videoStreamPrefetchConcurrency] windows
+  /// are in flight at once: each still costs a full RPC round-trip, but the
+  /// round-trips overlap instead of queueing one behind another, which is
+  /// what keeps the pipeline ahead of the playhead. Failures stay quiet: a
+  /// batch stops advancing at the last window of its unbroken success run
+  /// (stepping over a hole would make later callers believe it is warm),
+  /// windows behind the failure still finish into the cache, and the serving
+  /// path retries the failed window when the player's next range reaches it.
   Future<void> prefetchThrough(int absoluteEnd, int total) async {
     if (_disposed) return;
     final last = min(absoluteEnd, total - 1);
     if (last < 0) return;
     final target = last ~/ videoStreamWindowBytes;
-    for (var index = _prefetchedTo < 0 ? 0 : _prefetchedTo + 1; index <= target; index++) {
+    var next = _prefetchedTo < 0 ? 0 : _prefetchedTo + 1;
+    while (next <= target) {
       if (_disposed) return;
-      try {
-        await windowData(index);
-      } on Object {
-        return;
+      final batchEnd = min(target, next + videoStreamPrefetchConcurrency - 1);
+      // Fire the whole batch before awaiting anything so K round-trips
+      // overlap; concurrent callers of the same window share one fetch via
+      // the in-flight dedupe in [windowData].
+      final futures = [
+        for (var index = next; index <= batchEnd; index++) windowData(index),
+      ];
+      // Consume every future even past a failure (unconsumed errors would
+      // surface as unhandled async exceptions), advancing only through the
+      // unbroken success run.
+      var failed = false;
+      for (var i = 0; i < futures.length; i++) {
+        try {
+          await futures[i];
+          if (!failed) _prefetchedTo = next + i;
+        } on Object {
+          failed = true; // 空洞留在原地:后窗数据照样进缓存,推进不越过它。
+        }
       }
-      _prefetchedTo = index;
+      if (failed) return; // 安静放弃:失败窗留给服务路径下次够到时重试。
+      next = batchEnd + 1;
     }
   }
 }

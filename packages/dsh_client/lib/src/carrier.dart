@@ -105,6 +105,15 @@ abstract class DshMuxLink {
   /// Asks the Host to stop [streamId]; late frames for it are ignored.
   void cancel(String streamId);
 
+  /// Adjusts the dead-link ping cadence at runtime. The mux widens the
+  /// interval while logical streams are in flight: under a saturated SSH
+  /// tunnel (4-window download pipelines over one lossy Wi-Fi TCP), a pong
+  /// can queue behind megabytes of in-flight window data and arrive after
+  /// the fixed interval — dart:io closes a WebSocket the moment a ping goes
+  /// unanswered, which used to kill perfectly alive links mid-download.
+  /// No-op by default: only WebSocket-backed links can act on it.
+  void setPingInterval(Duration interval) {}
+
   /// Closes the link. Codes follow WebSocket conventions (1000 normal,
   /// 4000+ client-defined) and are informational for non-WebSocket links.
   Future<void> close(int code, String reason);
@@ -222,6 +231,12 @@ class _WebSocketMuxLink implements DshMuxLink {
   final DshTracer? _tracer;
   DshMuxLossHandler? _onLost;
   bool _lost = false;
+
+  @override
+  void setPingInterval(Duration interval) {
+    if (_lost) return;
+    _socket.pingInterval = interval;
+  }
 
   @override
   void start({required DshMuxFrameHandler onFrame, required DshMuxLossHandler onLost}) {

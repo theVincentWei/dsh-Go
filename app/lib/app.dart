@@ -8,6 +8,7 @@ import 'companion/companion_initiative_owner.dart' show companionInitiativeProvi
 import 'l10n/l10n.dart';
 import 'performance/performance_state.dart';
 import 'performance/refresh_rate.dart';
+import 'remote/dev_emulator_host.dart' show emulatorAutoAttachProvider;
 import 'state/app_info.dart';
 import 'state/appearance_state.dart';
 import 'state/hub_desktop_sync.dart' show hubDesktopSyncProvider;
@@ -76,6 +77,9 @@ class _DshAppState extends ConsumerState<DshApp> with WidgetsBindingObserver {
     if (ref.read(starPromptGateProvider)) ref.read(starPromptProvider);
     // 伙伴小屋: her invitation ledger is read now, so it is known before the room opens.
     ref.read(companionInitiativeProvider);
+    // 仿真器验证构建(dart-define 门控):define 齐全时首启自动 attach 写死
+    // 主机;正常发版不带 define,这里零行为。见 remote/dev_emulator_host.dart。
+    unawaited(ref.read(emulatorAutoAttachProvider)());
     // 工坊宠物包自动更新: this build's deployment, once per launch, in the
     // background. No workshop, closed switch or unready preferences do nothing;
     // a failed cold-start pass is left to the next 宠物设置 visit.

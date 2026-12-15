@@ -289,6 +289,7 @@ Libraries.dev metal-fx, translated to Flutter GLSL.
 - `app/assets/model3d/3MFLoader.js`：包内 `examples/jsm/loaders/3MFLoader.js`，仅把 fflate 与 BufferGeometryUtils 的相对导入改到拍平后的 `./`，SHA256 `510cb53caf61030cc228d062dfc0e103bc4bbc1d6395a19b170a6c90317035bd`
 - `app/assets/model3d/GLTFLoader.js`：包内 `examples/jsm/loaders/GLTFLoader.js`，仅把 BufferGeometryUtils 与 SkeletonUtils 的相对导入改到拍平后的 `./`（unpkg CDN 的 `three@0.187.0`，2026-11-19 下载），SHA256 `bea30a75eb0e71c2834f50cd771de6b4a0d41fd492f444bacac462566b999a99`
 - `app/assets/model3d/SkeletonUtils.js`：包内 `examples/jsm/utils/` 原样（GLTFLoader 依赖，同一 unpkg 包，2026-11-19 下载），SHA256 `b1632a703206c3d830de9fcbe515696770d04b71a15ee6b50afa6d2c3298c86f`
+- `app/assets/model3d/STLLoader.js`：包内 `examples/jsm/loaders/STLLoader.js` 原样（jsdelivr CDN 的 `three@0.187.0`，2026-12-02 下载，导入本就指向 `three` 无需拍平），SHA256 `a07441b8cd812faf8049741fe5e95373b19547e4038694753dfec26fe230a7eb`
 - `app/assets/licenses/three-0.187.0-LICENSE.txt`：包内 `LICENSE` 原样，SHA256 `8b378ebe60e2fe500158cb0ac71cb5e8b7d92953c2abcc63a0eb90499653b5bc`
 - 来源：npm 镜像 registry.npmmirror.com 的 `three-0.187.0.tgz`（2026-11-19 下载）
 

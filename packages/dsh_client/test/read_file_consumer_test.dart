@@ -176,7 +176,9 @@ void main() {
     release.complete();
     final total = await reading;
     await consumed.future;
-    expect(readsWhileHeld, 1);
+    // While the first chunk is held, the pre-issued grid is already in flight
+    // (at most filePipelineWindows requests), and nothing new is issued.
+    expect(readsWhileHeld, filePipelineWindows);
     expect(progressWhileHeld, [0]);
     expect(total, 4);
     expect(bytes.takeBytes(), [1, 2, 3, 4]);
@@ -199,7 +201,9 @@ void main() {
     );
     expect(observed.zoneErrors, isEmpty);
     expect(observed.result, same(failure));
-    expect(carrier.reads, 1);
+    // The read stops without issuing anything beyond the grid already in
+    // flight.
+    expect(carrier.reads, filePipelineWindows);
     expect(progress, [0]);
   });
 
@@ -215,7 +219,9 @@ void main() {
       );
       expect(observed.zoneErrors, isEmpty);
       expect(observed.result, same(failure));
-      expect(host.reads, 1);
+      // The read stops without issuing anything beyond the grid already in
+      // flight; a synchronous abort can beat some of it to the wire.
+      expect(host.reads, inInclusiveRange(1, filePipelineWindows));
       expect(host.gets, 0);
       expect(host.errors, isEmpty);
     });
@@ -255,7 +261,10 @@ void main() {
     expect(progressWhileHeld, [0]);
     expect(total, 4);
     expect(progress, [0, 4]);
-    expect(host.reads, 1);
+    // The pre-issued grid is requested before the fallback GET runs (how
+    // many of its answers reached the wire before the first decode failure
+    // is timing, but never more than the pipeline holds).
+    expect(host.reads, inInclusiveRange(1, filePipelineWindows));
     expect(host.gets, 1);
     expect(host.errors, isEmpty);
   });
@@ -275,7 +284,7 @@ void main() {
     );
     expect(observed.zoneErrors, isEmpty);
     expect(observed.result, same(failure));
-    expect(host.reads, 1);
+    expect(host.reads, inInclusiveRange(1, filePipelineWindows));
     expect(host.gets, 1);
     expect(progress, [0]);
     expect(host.errors, isEmpty);

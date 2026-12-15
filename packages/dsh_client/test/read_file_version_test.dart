@@ -12,6 +12,7 @@ class _Files {
   final List<String?> versions;
   final offsets = <int>[], errors = <Object>[];
   int fallbackReads = 0;
+  int get pages => versions.length;
   late final client = DshClient(DshConnection(Uri.parse('http://127.0.0.1:${server.port}')));
   static Future<_Files> start(String? statVersion, List<String?> versions) async {
     final host = _Files(await HttpServer.bind(InternetAddress.loopbackIPv4, 0), statVersion, versions);
@@ -32,15 +33,22 @@ class _Files {
           } else if (request.uri.path == '/api/workspaceFiles/readBytes') {
             final args = (envelope['payload'] as Map)['args'] as Map;
             final range = (args['options'] as Map)['range'] as Map;
-            host.offsets.add(range['offset'] as int);
-            final index = host.offsets.length - 1;
+            final offset = range['offset'] as int;
+            host.offsets.add(offset);
+            // Real-Host window semantics at 2 bytes per scripted page: serve
+            // the requested offset, clamped at the file's end; reads past the
+            // end answer empty. The page's version follows the offset, so a
+            // change is tied to a position, not to a request count.
+            final start = offset.clamp(0, host.pages * 2);
+            final end = (offset + 2).clamp(0, host.pages * 2);
+            final page = (offset ~/ 2).clamp(0, host.versions.length - 1);
             value = {
               'absolutePath': '/synthetic/file',
-              'bytes': versions.length * 2,
-              'offset': range['offset'],
-              'data': [index * 2 + 1, index * 2 + 2],
-              'eof': index == versions.length - 1,
-              'version': ?versions[index],
+              'bytes': host.pages * 2,
+              'offset': offset,
+              'data': [for (var i = start; i < end; i++) i + 1],
+              'eof': end >= host.pages * 2,
+              'version': ?host.versions[page],
             };
           } else {
             throw StateError('Unexpected route ${request.uri.path}');
@@ -108,12 +116,17 @@ void main() {
         for (var i = 0; i < delivered; i++) [i * 2 + 1, i * 2 + 2],
       ]);
       expect(progress, [for (var i = 0; i <= delivered; i++) i * 2]);
-      expect(host.offsets, [for (var i = 0; i < (rejected == null ? delivered : delivered + 1); i++) i * 2]);
+      // Delivery still walks every scripted page offset in order; the request
+      // grid may additionally probe past the file, never holding more than
+      // filePipelineWindows windows in flight.
+      final touched = [for (var i = 0; i < (rejected == null ? delivered : delivered + 1); i++) i * 2];
+      expect(host.offsets.toSet(), containsAll(touched));
+      expect(host.offsets, hasLength(lessThanOrEqualTo(scenario.pages.length + filePipelineWindows)));
       expect(host.fallbackReads, 0);
       expect(host.errors, isEmpty);
     });
   }
-  test('async consumer finishes before changed window is requested and rejected', () async {
+  test('async consumer finishes before the changed window is delivered and rejected', () async {
     final host = await _Files.start('v1', ['v1', 'v2']);
     addTearDown(host.close);
     final entered = Completer<void>(), release = Completer<void>();
@@ -133,7 +146,11 @@ void main() {
     );
     final rejected = expectLater(read, throwsA(changed));
     await entered.future;
-    expect(host.offsets, [0]);
+    // The grid may already have requested the changed page while the consumer
+    // holds the first chunk, but no window past the first is delivered before
+    // that chunk lands; the read then rejects from the next offset's version.
+    expect(host.offsets, hasLength(lessThanOrEqualTo(filePipelineWindows)));
+    expect(host.offsets.toSet(), contains(0));
     expect(progress, [0]);
     release.complete();
     await rejected;
@@ -141,7 +158,8 @@ void main() {
       [1, 2],
     ]);
     expect(progress, [0, 2]);
-    expect(host.offsets, [0, 2]);
+    expect(host.offsets.toSet(), containsAll([0, 2]));
+    expect(host.offsets, hasLength(lessThanOrEqualTo(filePipelineWindows + 1)));
     expect(host.fallbackReads, 0);
     expect(host.errors, isEmpty);
   });

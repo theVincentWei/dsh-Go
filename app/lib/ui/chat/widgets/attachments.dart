@@ -6,6 +6,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../../l10n/l10n.dart';
 import '../../../media/gallery.dart' show imageProviderBytes;
 import '../../../state/attachments.dart';
+import '../../model3d/model_3mf_viewer_page.dart' show isModel3dName, openModel3dBytes;
 import '../../shell/page_frame.dart';
 import '../../theme/app_icons.dart';
 import '../../theme/theme.dart';
@@ -98,7 +99,14 @@ class ComposerTray extends StatelessWidget {
                   image: MemoryImage(a.bytes),
                   onTap: () => openAttachmentGallery(context, gallery, initialPage: images.indexOf(a)),
                 )
-              : FileCard(name: a.name, bytes: a.size, height: 56, tinted: true);
+              : FileCard(
+                  name: a.name,
+                  bytes: a.size,
+                  height: 56,
+                  tinted: true,
+                  // 挑好的 3D 模型还没发出就能预览(字节就在本地)。
+                  onTap: isModel3dName(a.name) ? () => openModel3dBytes(context, name: a.name, bytes: a.bytes) : null,
+                );
           final label = i < labels.length ? labels[i] : null;
           return _Removable(
             onRemove: () => onRemove(a),
@@ -208,7 +216,16 @@ class SentAttachments extends StatelessWidget {
       for (var i = 0; i < images.length; i++)
         _SessionImage(sessionId: sessionId!, images: images, index: i, single: single),
       for (final d in drafts)
-        if (!d.isImage) FileCard(name: d.name, bytes: d.size),
+        if (!d.isImage)
+          isModel3dName(d.name)
+              ? FileCard(
+                  name: d.name,
+                  bytes: d.size,
+                  // 草稿字节在本地,直接开内置 3D 视图;已发送文件走 Host
+                  // 字节通道,那扇门还没修,先保持不可点。
+                  onTap: () => openModel3dBytes(context, name: d.name, bytes: d.bytes),
+                )
+              : FileCard(name: d.name, bytes: d.size),
       for (final f in files) FileCard(name: f.name ?? l10n.chatFile, bytes: f.bytes),
     ];
     return Wrap(alignment: WrapAlignment.end, spacing: 4, runSpacing: 4, children: children);
@@ -356,7 +373,7 @@ class _ImagePlaceholder extends StatelessWidget {
 
 /// A file attachment: type badge, name, "PDF · 1.2 MB".
 class FileCard extends StatelessWidget {
-  const FileCard({super.key, required this.name, this.bytes, this.height = 56, this.tinted = false});
+  const FileCard({super.key, required this.name, this.bytes, this.height = 56, this.tinted = false, this.onTap});
 
   final String name;
   final int? bytes;
@@ -364,6 +381,10 @@ class FileCard extends StatelessWidget {
 
   /// On the composer's glass (a faint fill) rather than a bubble-coloured card.
   final bool tinted;
+
+  /// Optional whole-card tap; null leaves the card inert (已发送文件暂无
+  /// 本地字节,保持不可点)。
+  final VoidCallback? onTap;
 
   @override
   Widget build(BuildContext context) {
@@ -376,7 +397,7 @@ class FileCard extends StatelessWidget {
     final onBadge = dsh.onIdentity[tint % dsh.onIdentity.length];
     final meta = [if (ext != null) ext.toUpperCase(), if (bytes != null) formatBytes(bytes!)].join(' · ');
     // 外圆角 16、内边距 8、类型块圆角 8:内外同心(16 − 8)。
-    return Container(
+    final card = Container(
       height: height,
       constraints: const BoxConstraints(minWidth: 140, maxWidth: 220),
       padding: const EdgeInsets.fromLTRB(8, 8, 16, 8),
@@ -413,6 +434,12 @@ class FileCard extends StatelessWidget {
           ),
         ],
       ),
+    );
+    if (onTap == null) return card;
+    return Semantics(
+      button: true,
+      enabled: true,
+      child: GestureDetector(onTap: onTap, child: card),
     );
   }
 

@@ -52,7 +52,16 @@ typedef SSHX11ForwardHandler = void Function(SSHX11Channel channel);
 // /// key exchange.
 // typedef SSHHostKeysHandler = void Function(List<Uint8List>);
 
-const _initialWindowSize = 1024 * 1024 * 2;
+// 8 MiB(2026-12-16 第五轮定案,原 2 MiB):窗口是 sshd→手机下行吞吐的直接
+// 上限——授予阈值是半窗(ssh_channel.dart `_windowAdjustThreshold` =
+// initialWindowSize ~/ 2 = 1 MiB),grant 只在累计 1 MiB 才发,叠加消费节奏
+// (逐窗解码)后形成「窗口耗尽→等 grant→grant 迟到」的呼吸循环,实测把下行
+// 锁死在 ~0.5 MB/s(真机 rttMin 1.75-1.99s = 16 个 256KiB 请求被 Nagle 式
+// 逐个串行化的应答间隔;Mac 同栈探针 16 并发 RTT 恒等 3136ms vs OpenSSH 隧道
+// 68-123ms,remote-fix/round5-probe 可复跑)。8 MiB = 流水线天花板
+// (16 窗 × 256 KiB = 4 MiB)的 2 倍余量,窗口永不再耗尽,sshd 连续发送不
+// 空转;SSHD 端按客户端申报回窗,无协议兼容性影响。
+const _initialWindowSize = 1024 * 1024 * 8;
 
 const _maximumPacketSize = 32768;
 

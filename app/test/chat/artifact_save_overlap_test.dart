@@ -37,7 +37,8 @@ class _Downloads extends DshCarrier {
     final stat = {'absolutePath': _artifacts[index].path, 'version': 'v1', 'bytes': bytes.length};
     if (endpoint == 'workspaceFiles/stat') return RpcOk(stat);
     if (endpoint == 'workspaceFiles/readBytes') {
-      entered[index].complete();
+      // 4 路流水线会为同一文件预发多个窗口:只记录第一个请求,后续幂等跳过。
+      if (!entered[index].isCompleted) entered[index].complete();
       await release[index].future;
       return RpcOk({...stat, 'offset': 0, 'data': base64Encode(bytes), 'eof': true});
     }

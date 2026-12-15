@@ -77,6 +77,10 @@ class FakePluginCarrier extends DshCarrier {
 }
 
 class FakeMuxLink implements DshMuxLink {
+  // mux 的 WS 节流仅 WebSocket 链需要;tunnel/假件链自带健康判定,空实现。
+  @override
+  void setPingInterval(Duration interval) {}
+
   DshMuxFrameHandler? _onFrame;
   String? _eventsId;
 

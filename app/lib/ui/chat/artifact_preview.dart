@@ -20,6 +20,7 @@ import '../../l10n/l10n.dart';
 import '../../media/gallery.dart' show GallerySaveException, imageProviderBytes, mediaChannelProvider;
 import '../../media/svg.dart' show SvgRasterException, isSvgPath, rasterizeSvg;
 import '../../media/video.dart' show mediaVideoChannelProvider;
+import '../model3d/model_3mf_viewer_page.dart' show Model3mfViewerPage;
 import 'media/media_video_viewer.dart' show MediaVideoViewerPage;
 import '../../state/artifact_files.dart';
 import '../../state/artifacts.dart';
@@ -65,6 +66,10 @@ String? _folderOf(String path) {
   return cut == 0 ? '/' : path.substring(0, cut);
 }
 
+/// 3D 模型预览一次读进内存的上限;超过报「加载失败」(真实切片件的常见体量
+/// 在 50MB 内,与 [HtmlPreviewServer] 的网页档同量级偏松)。
+const modelPreviewFileBytes = 128 * 1024 * 1024;
+
 String _extensionOf(String path) {
   final name = baseName(path).toLowerCase();
   final dot = name.lastIndexOf('.');
@@ -90,6 +95,9 @@ enum PreviewMode {
   /// HTML(不含 mhtml):回环服务器取来工作区文件,WebView 渲染。
   web,
 
+  /// 3D 打印模型(.stl/.3mf/.glb/.gltf):内置 three.js 视图,读工作区字节。
+  model3d,
+
   /// Audio / video: played by the in-app player (音频视频归一,同一播放器).
   player,
 
@@ -104,6 +112,7 @@ PreviewMode previewModeOf(String path, {bool officeToPdf = false}) {
   if (ext == 'xlsx' || ext == 'xlsm') return PreviewMode.workbook;
   if (ext == 'csv' || ext == 'tsv') return PreviewMode.table;
   if (ext == 'html' || ext == 'htm') return PreviewMode.web;
+  if (ext == 'stl' || ext == '3mf' || ext == 'glb' || ext == 'gltf') return PreviewMode.model3d;
   if (isOfficePath(path)) {
     return officeToPdf ? PreviewMode.office : PreviewMode.unsupported;
   }
@@ -533,6 +542,18 @@ class _ArtifactPreviewPageState extends ConsumerState<ArtifactPreviewPage> {
           artifact: _artifact,
           revision: _revision,
           onOpen: _openElsewhere,
+        ),
+        PreviewMode.model3d => Model3mfViewerPage.bytes(
+          // Fresh state on revision change: the bytes are read lazily on the
+          // viewer's first request and cached for the page's lifetime.
+          key: ValueKey('model3d-${_artifact.path}-$_revision'),
+          modelName: _artifact.name,
+          modelBytes: () async {
+            final source = ref.read(workspaceSourceProvider(widget.sessionId));
+            if (source == null) throw StateError('workspace source unavailable');
+            return readWorkspaceBytes(source, _artifact.path, maxBytes: modelPreviewFileBytes);
+          },
+          title: _artifact.name,
         ),
         PreviewMode.pdf || PreviewMode.office => _PdfPreview(
           key: ValueKey(mode),

@@ -148,6 +148,10 @@ class _Carrier extends DshCarrier {
 }
 
 class _Wire implements DshMuxLink {
+  // mux 的 WS 节流仅 WebSocket 链需要;tunnel/假件链自带健康判定,空实现。
+  @override
+  void setPingInterval(Duration interval) {}
+
   late DshMuxFrameHandler frame;
   final opened = <(String, String, Map<String, Object?>)>[];
   final cancelled = <String>[];

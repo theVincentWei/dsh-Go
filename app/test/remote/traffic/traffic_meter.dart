@@ -123,6 +123,10 @@ class MeteredCarrier extends DshCarrier {
 }
 
 class _MeteredLink implements DshMuxLink {
+  // mux 的 WS 节流仅 WebSocket 链需要;tunnel/假件链自带健康判定,空实现。
+  @override
+  void setPingInterval(Duration interval) {}
+
   _MeteredLink(this._inner, this._meter);
 
   final DshMuxLink _inner;

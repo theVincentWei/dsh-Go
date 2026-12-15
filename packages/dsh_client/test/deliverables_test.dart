@@ -132,10 +132,12 @@ void main() {
           final range = ((args['options'] as Map)['range'] as Map);
           final offset = range['offset'] as int;
           final length = range['length'] as int;
+          // Reads past the end (speculative grid probes) answer empty.
+          final start = offset.clamp(0, content.length);
           final end = (offset + length).clamp(0, content.length);
           return {
             'offset': offset,
-            'data': base64Encode(content.sublist(offset, end)),
+            'data': base64Encode(content.sublist(start, end)),
             'eof': end >= content.length,
             'absolutePath': '/w/a.bin',
             'version': 'v1',
@@ -160,7 +162,11 @@ void main() {
         for (final (e, a) in carrier.calls)
           if (e == 'workspaceFiles/readBytes') a,
       ];
-      expect(reads, hasLength(2));
+      // Pipelined: the first grid is pre-issued and a full delivery frees its
+      // slot, so the read may probe past eof — never more than one grid
+      // beyond the file's actual windows.
+      final windows = (content.length + fileWindowBytes - 1) ~/ fileWindowBytes;
+      expect(reads, hasLength(lessThanOrEqualTo(windows + filePipelineWindows)));
       expect(reads.first['workspaceFileScopeId'], 's1');
       expect(reads.first['path'], 'a.bin');
     });
@@ -320,8 +326,10 @@ void main() {
           } else {
             final range = (args['options'] as Map)['range'] as Map;
             final offset = range['offset'] as int;
+            // Reads past the end (speculative grid probes) answer empty.
+            final start = offset.clamp(0, content.length);
             final end = (offset + (range['length'] as int)).clamp(0, content.length);
-            bytes = content.sublist(offset, end);
+            bytes = content.sublist(start, end);
             value = {...stat, 'offset': offset, 'eof': end >= content.length, 'data': null};
           }
           // The Host's Connection answer: undici's FormData encoding.
@@ -356,7 +364,14 @@ void main() {
       addTearDown(() => server.close(force: true));
       final client = DshClient(DshConnection(Uri.parse('http://127.0.0.1:${server.port}')));
       expect(await client.readFileBytes('s', 'big.bin'), content);
-      expect(endpoints, ['workspaceFiles/stat', 'workspaceFiles/readBytes', 'workspaceFiles/readBytes']);
+      // Pipelined: stat first, then at most the file's windows plus one grid
+      // worth of readBytes requests, before the Office route.
+      expect(endpoints.first, 'workspaceFiles/stat');
+      final windows = (content.length + fileWindowBytes - 1) ~/ fileWindowBytes;
+      expect(
+        endpoints.where((endpoint) => endpoint == 'workspaceFiles/readBytes'),
+        hasLength(lessThanOrEqualTo(windows + filePipelineWindows)),
+      );
 
       final office = await client.renderOfficePdf('s', 'deck.pptx');
       expect(utf8.decode(office.pdf), '%PDF-1.7 fake');

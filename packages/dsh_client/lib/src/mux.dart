@@ -78,6 +78,7 @@ class MuxOptions {
   const MuxOptions({
     this.readyTimeout = const Duration(seconds: 15),
     this.pingInterval = const Duration(seconds: 15),
+    this.busyPingInterval = const Duration(seconds: 45),
     this.retryCaps = const [
       Duration(milliseconds: 500),
       Duration(seconds: 1),
@@ -96,6 +97,18 @@ class MuxOptions {
   /// detection). Used by WebSocket carriers; tunnel carriers run their own
   /// health checks.
   final Duration pingInterval;
+
+  /// Widened [pingInterval] while logical streams are in flight (2026-12-15
+  /// download-disconnect fix): with pipelined reads every pong queues behind
+  /// in-flight window data on the same SSH tunnel, and dart:io closes the
+  /// socket the moment one ping goes unanswered — killing live links
+  /// mid-download. The pipeline self-tunes its window count (2–16 × 256 KiB)
+  /// under a hard 4 MiB in-flight budget (files_api.dart), so a pong cannot
+  /// starve across that budget while the link still moves; the wider
+  /// interval stays as the second line of defense for a truly stalled pipe,
+  /// and idle links keep [pingInterval] so genuine dead-link detection
+  /// stays fast.
+  final Duration busyPingInterval;
 
   /// Backoff caps per attempt (50-100 % jitter), the last one repeats; same
   /// schedule as the official web client.
@@ -116,6 +129,10 @@ class DshMux {
   final StreamController<MuxGeneration> _generations = StreamController.broadcast();
   final Map<String, MuxStream> _streams = {};
   final Set<MuxStream> _pendingOpens = {};
+  // 2026-12-15 下载保活修复:4 路读流水线的应答在「全部送达、按 offset 顺序
+  // 交付」的间隙里会把流表清空,而链路仍被交付背压期正在消费的字节占着。
+  // 预留计数让这段间隙继续算在途,busy 心跳与 app 侧 miss 豁免不中断。
+  int _reservedWork = 0;
   final List<Completer<MuxGeneration>> _readyWaiters = [];
   final Map<String, HostEvent> _pendingRequests = {};
   final Random _random = Random();
@@ -154,6 +171,38 @@ class DshMux {
 
   /// Fires on every new ready generation: reopen your logical streams.
   Stream<MuxGeneration> get generations => _generations.stream;
+
+  /// Whether RPC streams are open or pending on the current link, or a reader
+  /// reserved the link via [reserveWork]. The app's SSH keepalive consults
+  /// this before counting a missed ping: slow (queued behind in-flight
+  /// download windows) is not dead (2026-12-15 fix).
+  bool get hasInFlightWork => _reservedWork > 0 || _streams.isNotEmpty || _pendingOpens.isNotEmpty;
+
+  /// Applies the busy/idle ping cadence to the current link (no-op when the
+  /// link does not implement it). Called wherever in-flight membership flips.
+  void _applyLinkPingThrottle() {
+    final link = _link;
+    if (link == null) return;
+    link.setPingInterval(hasInFlightWork ? options.busyPingInterval : options.pingInterval);
+  }
+
+  /// Reserves the link for a reader whose bytes occupy the tunnel outside the
+  /// stream table: the 4-window file pipeline holds fully-arrived windows
+  /// while its ordered delivery awaits the consumer. A depth counter — two
+  /// concurrent readers must not release each other's reservation. While
+  /// held, [hasInFlightWork] stays true, so the busy ping cadence holds and
+  /// the app's SSH keepalive does not count misses.
+  void reserveWork() {
+    _reservedWork += 1;
+    _applyLinkPingThrottle();
+  }
+
+  /// Drops one [reserveWork] reservation; extra releases are no-ops.
+  void releaseWork() {
+    if (_reservedWork == 0) return;
+    _reservedWork -= 1;
+    _applyLinkPingThrottle();
+  }
   MuxGeneration? get generation => _state == DshConnectionState.connected ? _generation : null;
 
   /// Number of the last accepted ready on this mux, or 0 before its first.
@@ -222,6 +271,7 @@ class DshMux {
       _sendOpen(link, stream);
     } else {
       _pendingOpens.add(stream);
+      _applyLinkPingThrottle();
       _running = true;
       _ensureConnecting();
     }
@@ -314,6 +364,10 @@ class DshMux {
       },
     );
     if (_link != link) return; // lost while starting
+    // 2026-12-15 破口 C:新链构造时只带 idle 间隔;重连换链若预留/在途仍在,
+    // attach 即刻补上 busy 心跳,不等下一次开流才纠正。空闲时不重发——构造
+    // 已是 idle,多发一次会打乱既有节流序列的断言口径。
+    if (hasInFlightWork) link.setPingInterval(options.busyPingInterval);
     final eventsId = uuidV4();
     _eventsStreamId = eventsId;
     _trace({
@@ -425,6 +479,7 @@ class DshMux {
     _pendingRequests.clear();
     final streams = [..._streams.values];
     _streams.clear();
+    _applyLinkPingThrottle();
     for (final stream in streams) {
       stream._fail(failure);
     }
@@ -471,6 +526,7 @@ class DshMux {
   void _sendOpen(DshMuxLink link, MuxStream stream) {
     stream._carrier = link;
     _streams[stream.streamId] = stream;
+    _applyLinkPingThrottle();
     _trace({'type': 'open', 'streamId': stream.streamId, 'endpoint': stream.endpoint, 'payload': stream._payload});
     link.open(stream.streamId, stream.endpoint, stream._payload);
     stream._opened = true;
@@ -542,6 +598,7 @@ class MuxStream {
     _cancelled = true;
     _mux._pendingOpens.remove(this);
     _mux._streams.remove(streamId);
+    _mux._applyLinkPingThrottle();
     final link = _carrier;
     if (_opened && _mux._isLive(link)) {
       _mux._traceOut({'type': 'cancel', 'streamId': streamId});
@@ -573,10 +630,12 @@ class MuxStream {
       case 'end':
         _terminal = true;
         _mux._streams.remove(streamId);
+        _mux._applyLinkPingThrottle();
         unawaited(_controller.close());
       case 'error':
         _terminal = true;
         _mux._streams.remove(streamId);
+        _mux._applyLinkPingThrottle();
         _controller.addError(DshRemoteException.fromJson(frame['error']));
         unawaited(_controller.close());
     }
