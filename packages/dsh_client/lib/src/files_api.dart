@@ -315,8 +315,14 @@ extension DshFilesApi on DshClient {
     final issuedAt = <int, Stopwatch>{};
     var windows = filePipelineWindows;
     var rttMs = 0.0;
+    // 吞吐只量「busy span」:本轮第一次交付到最近一次交付之间的实际时长
+    // (2026-12-15 第四轮真机修正:旧分母是重置以来的墙钟,把排空等待也算进
+    // 去——吞吐被系统性低估,drain 闸随之收 2 窗停等,吞吐更低再收=速率
+    // 一路下坠锁死在低速)。thrWatch 只是区间的单调钟,永不在测量中途归零。
     final thrWatch = Stopwatch()..start();
     var thrBytes = 0;
+    int? thrFirstUs;
+    int? thrLastUs;
 
     Future<Object?> requestWindow(int index) {
       issuedAt[index] = Stopwatch()..start();
@@ -334,16 +340,20 @@ extension DshFilesApi on DshClient {
     /// only when the target differs by more than ±1 (RTT jitter must not
     /// thrash the window count).
     void reaimWindows() {
-      if (rttMs <= 0 || thrWatch.elapsedMilliseconds <= 0) return;
+      // 只在真正无样本时让路(Bug 2):时间分母 max(…,1) 防除零;分子分母
+      // 同窗口——都是首末交付之间的量。
+      final first = thrFirstUs;
+      final last = thrLastUs;
+      if (rttMs <= 0 || first == null || last == null) return;
+      final busyMs = ((last - first) / 1000.0).clamp(1.0, double.infinity);
       final next = adaptivePipelineWindows(
-        thrBytesPerMs: thrBytes / thrWatch.elapsedMilliseconds,
+        thrBytesPerMs: thrBytes / busyMs,
         rttMs: rttMs,
         windowBytes: fileWindowBytes,
       );
       thrBytes = 0;
-      thrWatch
-        ..reset()
-        ..start();
+      thrFirstUs = null;
+      thrLastUs = null;
       windows = adjustPipelineWindows(windows, next);
     }
 
@@ -409,6 +419,10 @@ extension DshFilesApi on DshClient {
           rttMs = rttMs <= 0 ? sample : rttMs * 0.7 + sample * 0.3;
         }
         thrBytes += data.length;
+        // 交付即喂时钟:本轮首末交付之间才是吞吐的真实分母(Bug 1)。
+        final nowUs = thrWatch.elapsedMicroseconds;
+        thrFirstUs ??= nowUs;
+        thrLastUs = nowUs;
         onProgress?.call(delivered, asInt(value['bytes']) ?? total);
         if (value['eof'] == true || data.isEmpty) {
           await drainInFlight(delivering);

@@ -12,6 +12,84 @@ Matcher get changed => isA<DshRemoteException>().having((error) => error.code, '
   {'path': 'big.bin'},
 );
 
+/// Real loopback HTTP answering window [index] after [delayFor]'s delay,
+/// concurrently — bursty links (mostly fast, periodic stalls) for decay
+/// regression. Tracks the server-side maximum of outstanding requests, in
+/// whole and in the late phase (answers past [lateFrom] windows served): a
+/// throughput estimate that decays across reaims drags the late phase to the
+/// two-window floor and shows up here.
+class _BurstHost {
+  _BurstHost._(this._server, this.content, this.delayFor, this.lateFrom) {
+    _server.listen((request) async {
+      try {
+        final envelope = jsonDecode(await utf8.decoder.bind(request).join()) as Map;
+        if (request.uri.path == '/api/workspaceFiles/stat') {
+          await _answer(request, envelope['rpcId'], {'absolutePath': '/w/big.bin', 'bytes': content.length, 'version': 'v1'});
+          return;
+        }
+        final range = ((envelope['payload'] as Map)['args'] as Map)['options']['range'] as Map;
+        final offset = range['offset'] as int;
+        outstanding += 1;
+        if (outstanding > maxConcurrent) maxConcurrent = outstanding;
+        await Future<void>.delayed(delayFor(offset ~/ fileWindowBytes));
+        outstanding -= 1;
+        served += 1;
+        if (served >= lateFrom && outstanding > maxConcurrentLate) maxConcurrentLate = outstanding;
+        // 越界的投机窗(网格探到 eof 之外)照 _PipelinedHost 答空数据+eof。
+        final start = offset.clamp(0, content.length);
+        final end = (start + fileWindowBytes).clamp(0, content.length);
+        await _answer(request, envelope['rpcId'], {
+          'absolutePath': '/w/big.bin',
+          'bytes': content.length,
+          'offset': start,
+          'data': base64Encode(content.sublist(start, end)),
+          'eof': end >= content.length,
+          'version': 'v1',
+        });
+      } catch (error) {
+        errors.add(error);
+        request.response.statusCode = 500;
+        await request.response.close();
+      }
+    });
+  }
+
+  static Future<_BurstHost> start({
+    required Uint8List content,
+    required Duration Function(int index) delayFor,
+    int lateFrom = 0,
+  }) async => _BurstHost._(await HttpServer.bind(InternetAddress.loopbackIPv4, 0), content, delayFor, lateFrom);
+
+  final HttpServer _server;
+  final Uint8List content;
+  final Duration Function(int index) delayFor;
+
+  /// Late-phase boundary in served windows; [maxConcurrentLate] observes
+  /// outstanding only past it.
+  final int lateFrom;
+
+  int outstanding = 0;
+  int served = 0;
+  int maxConcurrent = 0;
+  int maxConcurrentLate = 0;
+  final errors = <Object>[];
+
+  late final client = DshClient(DshConnection(Uri.parse('http://127.0.0.1:${_server.port}')));
+
+  Future<void> close() async {
+    await client.close();
+    await _server.close(force: true);
+  }
+
+  Future<void> _answer(HttpRequest request, Object? rpcId, Map<String, Object?> value) async {
+    request.response.headers.contentType = ContentType.json;
+    request.response.write(
+      jsonEncode({'type': 'server-response', 'rpcId': rpcId, 'result': {'ok': true, 'value': value}}),
+    );
+    await request.response.close();
+  }
+}
+
 /// Real loopback HTTP answering every window after a fixed delay,
 /// concurrently — a fat pipe with real propagation latency. Tracks the
 /// server-side maximum of outstanding requests: the in-flight window count
@@ -329,6 +407,54 @@ void main() {
     expect(total, content.length);
     expect(host.maxConcurrent, lessThanOrEqualTo(16), reason: '窗口顶帽 16,总在途 ≤4MiB 心跳预算');
     expect(host.maxConcurrent, greaterThanOrEqualTo(10), reason: '固定延迟并发管道上,估计器必须爬过暖身格 4 爬向 16');
+    expect(host.errors, isEmpty);
+  });
+
+  // ── 第四轮(2026-12-15 真机铁证:速率 0.44→0.26MB/s 持续下坠) ──
+  // Bug 1:吞吐分母含排空等待 → 系统性低估 → drain 闸收 2 窗停等 → 更低估,
+  // 锁死低速。回归:爆发式停顿(每 4 窗一次 120ms 停顿)持续供数下,窗口必须
+  // 爬升且后程维持——busy-span 分母(首末交付之间)不把停顿算进吞吐。
+  test('sustained feed with bursts climbs and never locks at the floor', () async {
+    // 120 窗(30MiB)、每 8 窗一次 120ms 停顿:15 轮 reaim 含停顿,其余干净——
+    // 旧代码(分母含停顿)每轮都把吞吐往下拖,drain 闸/BDP 项合力压回 2 窗
+    // 停等;busy-span 分母(首末交付之间)不含批间停顿,窗口维持高位。
+    final content = Uint8List.fromList(List.generate(120 * fileWindowBytes, (i) => i % 251));
+    final host = await _BurstHost.start(
+      content: content,
+      delayFor: (index) => index % 8 == 7 ? const Duration(milliseconds: 120) : Duration.zero,
+      lateFrom: 60,
+    );
+    addTearDown(host.close);
+    final chunks = <Uint8List>[];
+    final total = await host.client.readFile('s', 'big.bin', onChunk: chunks.add);
+    expect(total, content.length);
+    expect(host.maxConcurrent, lessThanOrEqualTo(16), reason: '硬闸口径不变');
+    // 停顿窗的 rtt EMA 会把 BDP 项周期性压小(窗口 16↔低值振荡),但 busy-span
+    // 分母让吞吐保持真实,窗口必然回到高位;旧代码(分母含停顿)一路衰减锁死,
+    // 峰值只有暖身格 4。8 = 「爬升过、没锁死」的判别线。
+    expect(host.maxConcurrent, greaterThanOrEqualTo(8), reason: '爆发供数也要爬升,不得被排空闸压回 2 窗停等(旧 bug 峰值=4)');
+    expect(host.maxConcurrentLate, greaterThanOrEqualTo(6), reason: '后半程(多轮含停顿 reaim 之后)仍须维持在判别线之上——吞吐估计不得系统性衰减锁死');
+    expect(host.errors, isEmpty);
+  });
+
+  // Bug 2 守卫:thrWatch 归零后 elapsed≈0 曾让 reaim 直接 return 不重算。
+  // 回归:重查窗密集到达(交付极快)时窗口数仍能上调——慢启动格 4 必须能离开。
+  test('rapid deliveries still re-aim (guard uses samples, not elapsed clock)', () async {
+    // 零延迟批到达 ×40 窗:reaim 间隔整毫秒数为 0,旧守卫 elapsed<=0 直接
+    // return(窗口永远停在暖身格 4,后程并发=4);新守卫只在真无样本时让路
+    // (busyMs=max(span,1) 防除零),快管道 BDP 小,aim 落下限 2——后程并发
+    // ≤3 与旧代码的 4 判然有别。
+    final content = Uint8List.fromList(List.generate(40 * fileWindowBytes, (i) => i % 251));
+    final host = await _BurstHost.start(content: content, delayFor: (_) => Duration.zero, lateFrom: 12);
+    addTearDown(host.close);
+    final chunks = <Uint8List>[];
+    final total = await host.client.readFile('s', 'big.bin', onChunk: chunks.add);
+    expect(total, content.length);
+    // 判别核心:旧守卫把窗口钉死在暖身格 4(后程并发恒 =4);新守卫下 reaim
+    // 真执行,快管道的解码抖动会让目标离开 4(本机实测后程并发 ~8)。两端都
+    // 不写死数字,只断言「离开了 4」。
+    expect(host.maxConcurrentLate == 4, isFalse, reason: 'reaim 必须执行:窗口数不得被 elapsed≈0 守卫钉死在暖身格 4');
+    expect(host.maxConcurrentLate, lessThanOrEqualTo(16), reason: '硬闸口径不变');
     expect(host.errors, isEmpty);
   });
 
