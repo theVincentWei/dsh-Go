@@ -33,6 +33,11 @@ class _BurstHost {
         if (outstanding > maxConcurrent) maxConcurrent = outstanding;
         await Future<void>.delayed(delayFor(offset ~/ fileWindowBytes));
         outstanding -= 1;
+        final gapUs = _servedClock.elapsedMicroseconds;
+        if (served > 0 && gapUs > maxServedGapMs * 1000) maxServedGapMs = gapUs ~/ 1000;
+        _servedClock
+          ..reset()
+          ..start();
         served += 1;
         if (served >= lateFrom && outstanding > maxConcurrentLate) maxConcurrentLate = outstanding;
         // 越界的投机窗(网格探到 eof 之外)照 _PipelinedHost 答空数据+eof。
@@ -72,6 +77,9 @@ class _BurstHost {
   int served = 0;
   int maxConcurrent = 0;
   int maxConcurrentLate = 0;
+
+  int maxServedGapMs = 0;
+  final _servedClock = Stopwatch()..start();
   final errors = <Object>[];
 
   late final client = DshClient(DshConnection(Uri.parse('http://127.0.0.1:${_server.port}')));
@@ -415,13 +423,14 @@ void main() {
   // 锁死低速。回归:爆发式停顿(每 4 窗一次 120ms 停顿)持续供数下,窗口必须
   // 爬升且后程维持——busy-span 分母(首末交付之间)不把停顿算进吞吐。
   test('sustained feed with bursts climbs and never locks at the floor', () async {
-    // 120 窗(30MiB)、每 8 窗一次 120ms 停顿:15 轮 reaim 含停顿,其余干净——
-    // 旧代码(分母含停顿)每轮都把吞吐往下拖,drain 闸/BDP 项合力压回 2 窗
-    // 停等;busy-span 分母(首末交付之间)不含批间停顿,窗口维持高位。
+    // 第五轮定案回归(2026-12-16 真机日志:rtt EMA 1.7→7.6s 含排队膨胀,窗口
+    // 4↔16 锯齿,gap 2-7s 零传输)。大 BDP 宿主:40ms 基速 + 每 16 窗一次
+    // 120ms 突刺 ×120 窗(停顿密度对齐真机:稀疏突刺 vs 高频 reaim)。min-RTT
+    // 不含排队 → aim 稳定 → 爬到顶帽后稳住;EMA 版会周期性塌陷。
     final content = Uint8List.fromList(List.generate(120 * fileWindowBytes, (i) => i % 251));
     final host = await _BurstHost.start(
       content: content,
-      delayFor: (index) => index % 8 == 7 ? const Duration(milliseconds: 120) : Duration.zero,
+      delayFor: (index) => index % 16 == 15 ? const Duration(milliseconds: 120) : const Duration(milliseconds: 40),
       lateFrom: 60,
     );
     addTearDown(host.close);
@@ -429,11 +438,12 @@ void main() {
     final total = await host.client.readFile('s', 'big.bin', onChunk: chunks.add);
     expect(total, content.length);
     expect(host.maxConcurrent, lessThanOrEqualTo(16), reason: '硬闸口径不变');
-    // 停顿窗的 rtt EMA 会把 BDP 项周期性压小(窗口 16↔低值振荡),但 busy-span
-    // 分母让吞吐保持真实,窗口必然回到高位;旧代码(分母含停顿)一路衰减锁死,
-    // 峰值只有暖身格 4。8 = 「爬升过、没锁死」的判别线。
-    expect(host.maxConcurrent, greaterThanOrEqualTo(8), reason: '爆发供数也要爬升,不得被排空闸压回 2 窗停等(旧 bug 峰值=4)');
-    expect(host.maxConcurrentLate, greaterThanOrEqualTo(6), reason: '后半程(多轮含停顿 reaim 之后)仍须维持在判别线之上——吞吐估计不得系统性衰减锁死');
+    expect(host.maxConcurrent, greaterThanOrEqualTo(14), reason: '大 BDP 管道必须爬到顶帽附近');
+    // 塌陷判据:后程(served≥60 之后)峰值并发。EMA 版(真机锯齿形态)窗口周期
+    // 性塌 16→3,后程峰值只剩暖身格量级(~4);min-RTT 版窗口钉在顶帽,后程
+    // 峰值=顶帽。服务端批间低谷是客户端逐窗解码 refill 斜坡,非窗口塌陷。
+    expect(host.maxConcurrentLate, greaterThanOrEqualTo(12), reason: '后程峰值必须仍在顶帽量级——EMA 版周期性塌 16→3 时后程峰值≈4,在此红');
+    expect(host.maxServedGapMs, lessThan(1000), reason: '不得出现 >1s 零传输间隔');
     expect(host.errors, isEmpty);
   });
 

@@ -341,6 +341,14 @@ extension DshFilesApi on DshClient {
     final issuedAt = <int, Stopwatch>{};
     var windows = filePipelineWindows;
     var rttMs = 0.0;
+    // BBR 式 min-RTT(2026-12-16 第五轮真机定案):EMA 把排空期排队算进 RTT
+    // (真机 1.7→7.6s,膨胀 100 倍),aim=thr×rtt 变垃圾,窗口 4↔16 锯齿。链路
+    // BDP 只认不含排队的最快样本:rttMin = min(样本, rttMin×1.01+1ms),暖身
+    // 低并发期样本(≤4 在途,基本不含排队)天然作锚;上漂应对链路真变慢。
+    var rttMinMs = 0.0;
+    // 吞吐同理:busy-span 单轮样本 300 倍波动(8ms↔2764ms),取最近 5 轮中位数
+    // 喂估计器(BDP 与 drain 闸共用),抗离群。
+    final thrHistory = <double>[];
     // 吞吐只量「busy span」:本轮第一次交付到最近一次交付之间的实际时长
     // (2026-12-15 第四轮真机修正:旧分母是重置以来的墙钟,把排空等待也算进
     // 去——吞吐被系统性低估,drain 闸随之收 2 窗停等,吞吐更低再收=速率
@@ -377,9 +385,14 @@ extension DshFilesApi on DshClient {
       final gapMs = ((nowUs - lastReaimUs) / 1000.0).toStringAsFixed(0);
       final busyMs = ((last - first) / 1000.0).clamp(1.0, double.infinity);
       final thrBytesPerMs = thrBytes / busyMs;
+      thrHistory.add(thrBytesPerMs);
+      if (thrHistory.length > 5) thrHistory.removeAt(0);
+      final thrMedian = [...thrHistory]..sort();
+      final thrMed = thrMedian[thrMedian.length ~/ 2];
       final (picked, aim, drainWindows, budgetWindows) = _pipelineWindowsDetailed(
-        thrBytesPerMs: thrBytesPerMs,
-        rttMs: rttMs,
+        thrBytesPerMs: thrMed,
+        // BDP 只认不含排队的最快样本(第五轮定案):EMA 仅留作观测对照。
+        rttMs: rttMinMs,
         windowBytes: fileWindowBytes,
       );
       thrBytes = 0;
@@ -388,11 +401,13 @@ extension DshFilesApi on DshClient {
       final prev = windows;
       windows = adjustPipelineWindows(prev, picked);
       if (filePipelineDiag) {
-        // 纯观测行:rtt 含排队(EMA),thr 为 busy-span;gap 是距上次 reaim 的
-        // 墙钟间隔——停顿期无交付无 reaim,gap 即停顿时长。
+        // 纯观测行:rtt 含排队(EMA,仅对照),rttMin 为判定输入;thr 为本轮
+        // busy-span 原值(仅对照),thrMed 为 5 轮中位数(判定输入);gap 是距上
+        // 次 reaim 的墙钟间隔——停顿期无交付无 reaim,gap 即停顿时长。
         _pipelineDiag(
           'reaim w=$prev→$windows aim=$aim drain=$drainWindows budget=$budgetWindows '
-          'rtt=${rttMs.toStringAsFixed(1)}ms thr=${thrBytesPerMs.toStringAsFixed(0)}B/ms '
+          'rtt=${rttMs.toStringAsFixed(1)}ms rttMin=${rttMinMs.toStringAsFixed(1)}ms '
+          'thr=${thrBytesPerMs.toStringAsFixed(0)}B/ms thrMed=${thrMed.toStringAsFixed(0)}B/ms '
           'busy=${busyMs.toStringAsFixed(1)}ms gap=${gapMs}ms inFlight=${inFlight.length} delivered=$delivered',
         );
         if (windows != prev) {
@@ -462,6 +477,8 @@ extension DshFilesApi on DshClient {
         if (rttSample != null) {
           final sample = rttSample.elapsedMicroseconds / 1000.0;
           rttMs = rttMs <= 0 ? sample : rttMs * 0.7 + sample * 0.3;
+          final drifted = rttMinMs * 1.01 + 1.0;
+          rttMinMs = rttMinMs <= 0 ? sample : (sample < drifted ? sample : drifted);
         }
         thrBytes += data.length;
         // 交付即喂时钟:本轮首末交付之间才是吞吐的真实分母(Bug 1)。
