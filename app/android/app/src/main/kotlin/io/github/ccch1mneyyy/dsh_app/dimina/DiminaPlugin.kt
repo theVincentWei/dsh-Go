@@ -87,6 +87,9 @@ class DiminaPlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallHandl
         // 平台权限契约 v1 §6:第二扩展模块 dsh-permissions——容器侧 consent 的
         // 宿主读写口(容器 JS 查/置 per-appid 授权态)。注册时机同 dsh-notify。
         registerPermissionsExtModule()
+        // 原生摄像头 + ML Kit 物体识别(dshObjDetect 契约,SDK 内置实现,两宿主共用):
+        // photo=无 UI 单帧识别,live=原生全屏识别页+定格回 JS+keep 流推送。
+        Dimina.getInstance().registerExtModule(com.didi.dimina.ext.objdetect.ObjDetectExtModule.MODULE_NAME, com.didi.dimina.ext.objdetect.ObjDetectExtModule())
         // 框架升级链路:升级的检测/下载/弹窗确认/换包全在容器侧,小程序不参与;
         // 这里只把升级里程碑转发给 Flutter(市场页按真实状态刷新,不再轮询猜)。
         Dimina.getInstance().setOnMiniProgramUpdateListener(object : MiniProgramUpdateListener {
