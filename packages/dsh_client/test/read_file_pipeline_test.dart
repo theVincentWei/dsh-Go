@@ -24,7 +24,10 @@ Matcher get changed => isA<DshRemoteException>().having((error) => error.code, '
 ///   arrived past that grid — at that moment at least two requests
 ///   (`2×W` and `3×W`) are unanswered while a new one is being issued.
 class _PipelinedHost {
-  _PipelinedHost._(this._server, this.content, this.versions) {
+  /// [gated] false answers every window immediately: by the time a later
+  /// window's chunk is delivered, every readBytes stream has already ended —
+  /// the instant where the pipeline used to look idle to the keepalive.
+  _PipelinedHost._(this._server, this.content, this.versions, {required bool gated}) : _gated = gated {
     _server.listen((request) async {
       try {
         final envelope = jsonDecode(await utf8.decoder.bind(request).join()) as Map;
@@ -41,8 +44,8 @@ class _PipelinedHost {
           final start = offset.clamp(0, content.length);
           final end = (offset + fileWindowBytes).clamp(0, content.length);
           final page = (offset ~/ fileWindowBytes).clamp(0, versions.length - 1);
-          if (offset == 0) await gridSeen.future;
-          if (offset == 2 * fileWindowBytes || offset == 3 * fileWindowBytes) await refillSeen.future;
+          if (_gated && offset == 0) await gridSeen.future;
+          if (_gated && (offset == 2 * fileWindowBytes || offset == 3 * fileWindowBytes)) await refillSeen.future;
           events.add(('answer', offset));
           await _answer(request, envelope['rpcId'], {
             'absolutePath': '/w/big.bin',
@@ -63,12 +66,16 @@ class _PipelinedHost {
     });
   }
 
-  static Future<_PipelinedHost> start({required Uint8List content, List<String> versions = const ['v1']}) async =>
-      _PipelinedHost._(await HttpServer.bind(InternetAddress.loopbackIPv4, 0), content, versions);
+  static Future<_PipelinedHost> start({
+    required Uint8List content,
+    List<String> versions = const ['v1'],
+    bool gated = true,
+  }) async => _PipelinedHost._(await HttpServer.bind(InternetAddress.loopbackIPv4, 0), content, versions, gated: gated);
 
   final HttpServer _server;
   final Uint8List content;
   final List<String> versions;
+  final bool _gated;
 
   /// Server-side wall-clock order of requests and answers.
   final events = <(String, int)>[];
@@ -144,6 +151,28 @@ void main() {
     final answersBefore = host.events.take(refill).where((event) => event.$1 == 'answer').length;
     expect(requestsBefore, filePipelineWindows);
     expect(answersBefore, 2, reason: 'two grid answers were still outstanding');
+    expect(host.errors, isEmpty);
+  });
+
+  // 2026-12-15 下载保活修复:尾窗(321 字节)按 offset 顺序交付时,前四窗的
+  // readBytes 流早已 end、mux 流表为空——旧实现此刻误报空闲
+  // (hasInFlightWork=false):SSH 保活恢复计 miss、WS ping 弹回 15s,排空期
+  // 被误杀。交付背压期(直到 readFile 返回)必须保持在途口径。
+  test('delivery backpressure keeps the link busy until the read returns', () async {
+    final host = await _PipelinedHost.start(content: content, gated: false);
+    addTearDown(host.close);
+    final busyInTail = <bool>[];
+    var tails = 0;
+    final total = await host.client.readFile('s', 'big.bin', onChunk: (chunk) async {
+      if (chunk.length < fileWindowBytes) {
+        tails += 1;
+        busyInTail.add(host.client.mux.hasInFlightWork);
+      }
+    });
+    expect(total, content.length);
+    expect(tails, 1, reason: 'only the 321-byte tail window is short');
+    expect(busyInTail, [isTrue], reason: '交付背压期必须算在途,不得回落空闲口径');
+    expect(host.client.mux.hasInFlightWork, isFalse, reason: '读结束归还预留,口径回到空闲');
     expect(host.errors, isEmpty);
   });
 

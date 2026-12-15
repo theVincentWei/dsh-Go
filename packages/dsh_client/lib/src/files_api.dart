@@ -212,6 +212,27 @@ extension DshFilesApi on DshClient {
     String? expectedVersion, {
     int startOffset = 0,
   }) async {
+    // 从发窗到交付背压全程占住链路(2026-12-15):应答早已绪、按 offset 交付
+    // 在途时流表会瞬时清空,若此时算作空闲,SSH 保活恢复计 miss、WS ping 弹
+    // 回 15s——排空期误杀的口子。finally 归还,abort/取消/降级一并覆盖。
+    mux.reserveWork();
+    try {
+      return await _readWindowsLoop(sessionId, path, onChunk, onProgress, maxBytes, total, expectedVersion, startOffset: startOffset);
+    } finally {
+      mux.releaseWork();
+    }
+  }
+
+  Future<int> _readWindowsLoop(
+    String sessionId,
+    String path,
+    FutureOr<void> Function(Uint8List chunk) onChunk,
+    void Function(int received, int? total)? onProgress,
+    int? maxBytes,
+    int? total,
+    String? expectedVersion, {
+    int startOffset = 0,
+  }) async {
     var expected = expectedVersion;
     var delivered = startOffset;
     // In-flight answers by grid index; the window at index i asks for

@@ -146,4 +146,45 @@ void main() {
     expect(client.mux.hasInFlightWork, isFalse);
     expect(carrier.links.single.pingIntervals.last, throttleMux.pingInterval);
   });
+
+  // 2026-12-15 下载保活修复:读流水线交付背压期(应答全到、按 offset 交付中)
+  // 流表会瞬时清空,但字节仍占链路——预留计数让在途口径与 busy 心跳不断。
+  test('reserved link work keeps busy cadence and hasInFlightWork', () async {
+    final carrier = _ThrottleCarrier();
+    final client = await DshClient.connectCarrier(carrier, muxOptions: throttleMux);
+    addTearDown(client.close);
+    final link = carrier.links.single;
+    client.mux.reserveWork();
+    expect(client.mux.hasInFlightWork, isTrue, reason: '预留期等同在途');
+    expect(link.pingIntervals.last, throttleMux.busyPingInterval);
+    // 并发读者:一方释放不得解除另一方(深度计数,不是布尔)。
+    client.mux.reserveWork();
+    client.mux.releaseWork();
+    expect(client.mux.hasInFlightWork, isTrue);
+    expect(link.pingIntervals.last, throttleMux.busyPingInterval);
+    client.mux.releaseWork();
+    expect(client.mux.hasInFlightWork, isFalse);
+    expect(link.pingIntervals.last, throttleMux.pingInterval);
+    // 多余的 release 是无害 no-op(不平衡调用不把计数打成负数)。
+    client.mux.releaseWork();
+    expect(client.mux.hasInFlightWork, isFalse);
+    expect(link.pingIntervals.last, throttleMux.pingInterval);
+  });
+
+  // 2026-12-15 破口 C:重连换链继承当前口径。预留期链路丢失 → 重连出的新
+  // 链构造时只带 idle 间隔,attach 后必须立刻纠正成 busy,不等下一次开流。
+  test('a replacement link inherits the reserved busy cadence at attach', () async {
+    final carrier = _ThrottleCarrier();
+    final client = await DshClient.connectCarrier(carrier, muxOptions: throttleMux);
+    addTearDown(client.close);
+    client.mux.reserveWork();
+    final first = carrier.links.single;
+    expect(first.pingIntervals.last, throttleMux.busyPingInterval);
+    first.lose();
+    await Future<void>.delayed(const Duration(milliseconds: 30));
+    expect(carrier.links.length, greaterThanOrEqualTo(2), reason: '重连已换新链');
+    final second = carrier.links.last;
+    expect(second, isNot(same(first)));
+    expect(second.pingIntervals.last, throttleMux.busyPingInterval, reason: '新链 attach 即继承 busy,不得回落 idle 15s');
+  });
 }
