@@ -9,6 +9,14 @@ import 'package:flutter_test/flutter_test.dart';
 // 与真构建同一条编译期注入链;值是测试假件,不是任何真实凭据)。
 // 断言:门开、config 各字段就位、PEM base64 还原、bootstrap 真的写入
 // 固定 id 主机并把活动主机切过去。
+
+/// define 没注入(正常发版/CI/裸 `flutter test`)时,门控路径编译期就是关的,
+/// 本文件没有任何可测行为——整组 skip 而非 fail;只有带 define 跑(本地仿真器
+/// 验证,2c48ac8ac 的测试命令)才真正执行下面的断言。
+const _skipWithoutDefines = bool.hasEnvironment('DSH_DEFAULT_HOST')
+    ? false
+    : '未注入 --dart-define 假凭据(DSH_DEFAULT_HOST*),门控路径编译期关闭,无可测行为';
+
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
@@ -37,5 +45,5 @@ void main() {
     final secrets = await container.read(hostsProvider.notifier).loadSecrets(EmulatorHost.hostId);
     expect(secrets.privateKey, pem, reason: 'base64 解码还原 PEM 原文');
     expect(container.read(activeHostProvider), HostRef.ssh(EmulatorHost.hostId), reason: '本机默认态自动切到写死主机');
-  });
+  }, skip: _skipWithoutDefines);
 }
