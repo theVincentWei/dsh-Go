@@ -102,11 +102,11 @@ class MuxOptions {
   /// download-disconnect fix): with pipelined reads every pong queues behind
   /// in-flight window data on the same SSH tunnel, and dart:io closes the
   /// socket the moment one ping goes unanswered — killing live links
-  /// mid-download. The pipeline now caps in-flight bytes at
-  /// `filePipelineWindows × fileWindowBytes` (1 MiB, files_api.dart), so a
-  /// pong cannot starve across that budget while the link still moves; the
-  /// wider interval stays as the second line of defense for a truly stalled
-  /// pipe, and idle links keep [pingInterval] so genuine dead-link detection
+  /// mid-download. The pipeline self-tunes its window count (2–16 × 256 KiB)
+  /// under a hard 4 MiB in-flight budget (files_api.dart), so a pong cannot
+  /// starve across that budget while the link still moves; the wider
+  /// interval stays as the second line of defense for a truly stalled pipe,
+  /// and idle links keep [pingInterval] so genuine dead-link detection
   /// stays fast.
   final Duration busyPingInterval;
 

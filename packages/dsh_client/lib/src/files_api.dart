@@ -63,24 +63,79 @@ class DshFileWindow {
 /// Byte window size for paged reads (the Host caps one window at 2 MiB; a
 /// smaller ask is always legal).
 ///
-/// 256 KiB, not the Host maximum. The 4-window pipeline (ed24ac497) once put
-/// up to 8 MiB on the wire, and on a lossy link that backlog drains for tens
-/// of seconds — long enough to starve every heartbeat riding the same SSH
-/// tunnel: WS pongs and SSH keepalive replies queue behind the window bytes,
-/// so the peer / dart:io closes a link that is merely slow. One download
-/// burst, a stall, a reconnect, the next burst — the sawtooth the 2026-12-15
-/// field report pinned down ("since the 2 MiB×4 pipeline, downloads keep
-/// dropping; before it, they always ran through"). At 1 MiB total in flight
-/// the overlap ed24ac497 wanted stays intact (a LAN's BDP is ~100 KB, so
-/// throughput is untouched), while even a bad link drains the budget inside
-/// ~2 s — no 15 s/45 s heartbeat can starve behind it.
+/// 256 KiB on purpose. The pipeline keeps `windows × fileWindowBytes` bytes
+/// on the wire and self-tunes `windows` (see [adaptivePipelineWindows]);
+/// small windows make that dial turn finely: the estimator's floor of 2
+/// windows is 512 KiB — still far above a LAN's ~100 KB bandwidth-delay
+/// product — and its heartbeat budget ceiling is 16 windows = exactly
+/// [filePipelineMaxInFlightBytes]. At the Host's 2 MiB maximum the same
+/// machinery would degenerate (the 4 MiB budget admits just 2 windows, so
+/// nothing could ever adapt).
+///
+/// Small windows are also what killed the 2026-12-15 field sawtooth: the
+/// original 2 MiB×4 grid put 8 MiB on the wire, and on a lossy link that
+/// backlog drains for tens of seconds — WS pongs and SSH keepalive replies
+/// queue behind the window bytes and the peer closes a link that is merely
+/// slow ("since the 2 MiB×4 pipeline, downloads keep dropping; before it,
+/// they always ran through").
 const int fileWindowBytes = 256 * 1024;
 
-/// readBytes requests kept in flight while a read pages through a file: the
-/// first grid covers `filePipelineWindows × fileWindowBytes` (1 MiB) of
-/// lookahead, so one round trip of latency no longer sits between every two
-/// windows.
+/// Warmup grid, in flight until the estimator has samples (ed24ac497's
+/// shape: four windows overlap one round trip of latency).
 const int filePipelineWindows = 4;
+
+/// Hard ceiling on a pipeline's total in-flight bytes
+/// (`windows × fileWindowBytes`): even a bad link drains 4 MiB in ~2 s, far
+/// under the 15 s/45 s heartbeat lines, so tunnel heartbeats cannot starve
+/// behind the backlog. The 2026-12-15 field sawtooth was 8 MiB in flight
+/// doing exactly that — a real disconnect, not a false one.
+const int filePipelineMaxInFlightBytes = 4 * 1024 * 1024;
+
+/// The estimator re-aims once per this many delivered windows.
+const int _budgetRecheckWindows = 4;
+
+/// The in-flight window count a read pipeline aims at: the bandwidth-delay
+/// product of the observed throughput × RTT with a 1.5× headroom, expressed
+/// in windows. Two windows keep ed24ac497's overlap alive on the slowest
+/// link; the ceiling is 16 windows and, tighter, the heartbeat byte budget
+/// ([filePipelineMaxInFlightBytes] / [windowBytes]) — whatever the network
+/// does, the backlog stays inside the budget heartbeats survive.
+///
+/// The byte budget alone is not enough on a slow link: the RTT sample includes
+/// queueing, so BDP-aiming drifts up to the ceiling there too (4 MiB at
+/// 0.2 MB/s takes ~20 s to drain). [filePipelineDrainMs] is the real heartbeat
+/// safety line: in-flight bytes must drain in at most that long at the observed
+/// throughput, so a slow link keeps only the backlog it can clear in time.
+int adaptivePipelineWindows({
+  required double thrBytesPerMs,
+  required double rttMs,
+  required int windowBytes,
+}) {
+  if (thrBytesPerMs <= 0 || rttMs <= 0 || windowBytes <= 0) return filePipelineWindows;
+  final aim = (thrBytesPerMs * rttMs * 1.5 / windowBytes).ceil();
+  final budgetWindows = filePipelineMaxInFlightBytes ~/ windowBytes;
+  final drainWindows = (thrBytesPerMs * filePipelineDrainMs / windowBytes).floor();
+  var ceiling = budgetWindows < 16 ? budgetWindows : 16;
+  if (drainWindows < ceiling) ceiling = drainWindows;
+  const floor = 2;
+  if (aim < floor) return floor;
+  if (aim > ceiling) return ceiling;
+  return aim;
+}
+
+/// Longest a pipeline's in-flight backlog may take to drain at the observed
+/// throughput before the next window is issued: the tunnel's own idle ping
+/// closes a link whose pong is 15 s late, so the backlog is kept well under
+/// that (a third), leaving the queued heartbeat reply room to get through.
+const int filePipelineDrainMs = 5000;
+
+/// Hysteresis for the estimator: a target within ±1 of [current] is noise —
+/// keep the current count; only a bigger swing re-aims. Without this, RTT
+/// jitter thrashes the window count every recheck.
+int adjustPipelineWindows(int current, int target) {
+  if ((target - current).abs() <= 1) return current;
+  return target;
+}
 
 extension DshFilesApi on DshClient {
   /// `workspaceFiles/stat`: [path] absolute or relative to the Session's
@@ -253,14 +308,44 @@ extension DshFilesApi on DshClient {
     final inFlight = <int, Future<Object?>>{};
     var issued = 0;
     var delivering = 0;
+    // 自适应在途(2026-12-15 第三轮):每个请求天然是一次 RTT 探针(发出→应答
+    // 返回),每次交付喂吞吐平均;每 [_budgetRecheckWindows] 窗重算一次窗口数
+    // (EMA α=0.3,滞后 ±1 不动),任何网络下总在途都被
+    // [filePipelineMaxInFlightBytes] 闸住——带宽用满与心跳不饿死同时成立。
+    final issuedAt = <int, Stopwatch>{};
+    var windows = filePipelineWindows;
+    var rttMs = 0.0;
+    final thrWatch = Stopwatch()..start();
+    var thrBytes = 0;
 
-    Future<Object?> requestWindow(int index) => rpc.call('workspaceFiles/readBytes', {
-      'workspaceFileScopeId': sessionId,
-      'path': path,
-      'options': {
-        'range': {'offset': startOffset + index * fileWindowBytes, 'length': fileWindowBytes},
-      },
-    });
+    Future<Object?> requestWindow(int index) {
+      issuedAt[index] = Stopwatch()..start();
+      return rpc.call('workspaceFiles/readBytes', {
+        'workspaceFileScopeId': sessionId,
+        'path': path,
+        'options': {
+          'range': {'offset': startOffset + index * fileWindowBytes, 'length': fileWindowBytes},
+        },
+      });
+    }
+
+    /// Re-aims [windows] from the samples gathered since the last aim.
+    /// Keeps the current count until both estimators have data, and moves
+    /// only when the target differs by more than ±1 (RTT jitter must not
+    /// thrash the window count).
+    void reaimWindows() {
+      if (rttMs <= 0 || thrWatch.elapsedMilliseconds <= 0) return;
+      final next = adaptivePipelineWindows(
+        thrBytesPerMs: thrBytes / thrWatch.elapsedMilliseconds,
+        rttMs: rttMs,
+        windowBytes: fileWindowBytes,
+      );
+      thrBytes = 0;
+      thrWatch
+        ..reset()
+        ..start();
+      windows = adjustPipelineWindows(windows, next);
+    }
 
     /// Settles every answer still in flight from [from] on, without
     /// delivering it: a dropped speculative window's failure is not this
@@ -271,6 +356,7 @@ extension DshFilesApi on DshClient {
           if (key >= from) value,
       ];
       inFlight.removeWhere((index, _) => index >= from);
+      issuedAt.removeWhere((index, _) => index >= from);
       for (final future in dropped) {
         try {
           await future;
@@ -287,6 +373,7 @@ extension DshFilesApi on DshClient {
         if (key >= from) value.ignore();
       }
       inFlight.removeWhere((index, _) => index >= from);
+      issuedAt.removeWhere((index, _) => index >= from);
     }
 
     try {
@@ -297,6 +384,7 @@ extension DshFilesApi on DshClient {
       }
       while (true) {
         final value = asMapOrEmpty(await inFlight.remove(delivering)!);
+        final rttSample = issuedAt.remove(delivering);
         delivering += 1;
         final version = asString(value['version']);
         if (version != null && version.isNotEmpty) {
@@ -315,6 +403,12 @@ extension DshFilesApi on DshClient {
         }
         if (data.isNotEmpty) await onChunk(data);
         delivered = end;
+        // 刚走完一次「发出→应答」往返:喂两个估计器。
+        if (rttSample != null) {
+          final sample = rttSample.elapsedMicroseconds / 1000.0;
+          rttMs = rttMs <= 0 ? sample : rttMs * 0.7 + sample * 0.3;
+        }
+        thrBytes += data.length;
         onProgress?.call(delivered, asInt(value['bytes']) ?? total);
         if (value['eof'] == true || data.isEmpty) {
           await drainInFlight(delivering);
@@ -324,9 +418,13 @@ extension DshFilesApi on DshClient {
           await drainInFlight(delivering);
           break;
         }
-        // The slot is free and the grid strides still line up.
-        inFlight[issued] = requestWindow(issued);
-        issued += 1;
+        // 每轮重查窗后把在途补到当前目标数(交付减一、补位回满,目标上调时
+        // 一次补足——只补一的会在批次到达节奏下永远爬不上去)。
+        if (delivering % _budgetRecheckWindows == 0) reaimWindows();
+        while (inFlight.length < windows) {
+          inFlight[issued] = requestWindow(issued);
+          issued += 1;
+        }
       }
     } on Object {
       dropInFlight(delivering);
