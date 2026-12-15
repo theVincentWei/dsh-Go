@@ -94,6 +94,17 @@ const int filePipelineMaxInFlightBytes = 4 * 1024 * 1024;
 /// The estimator re-aims once per this many delivered windows.
 const int _budgetRecheckWindows = 4;
 
+/// 2026-12-16 第五轮观测:每次 reaim 输出一行结构化诊断(tag `[pipeline]`:
+/// windows prev→next / rtt / thr / aim / drain / budget / inFlight / 已交付 /
+/// 距上次 reaim 的墙钟间隔),窗口计数变化另起一行。纯观测,不动估计器逻辑。
+/// print 在 Android 由 Flutter 引擎重定向进 logcat(release 也可 grep),观察
+/// 结束由调用方置 false 关掉。
+bool filePipelineDiag = true;
+
+void _pipelineDiag(String message) {
+  if (filePipelineDiag) print('[pipeline] $message');
+}
+
 /// The in-flight window count a read pipeline aims at: the bandwidth-delay
 /// product of the observed throughput × RTT with a 1.5× headroom, expressed
 /// in windows. Two windows keep ed24ac497's overlap alive on the slowest
@@ -106,21 +117,36 @@ const int _budgetRecheckWindows = 4;
 /// 0.2 MB/s takes ~20 s to drain). [filePipelineDrainMs] is the real heartbeat
 /// safety line: in-flight bytes must drain in at most that long at the observed
 /// throughput, so a slow link keeps only the backlog it can clear in time.
-int adaptivePipelineWindows({
+/// [adaptivePipelineWindows] 的全量判定:(picked, aim, drainWindows,
+/// budgetWindows)。决策逻辑只有这一份,薄壳只取首元——日志与判定不会漂移。
+(int, int, int, int) _pipelineWindowsDetailed({
   required double thrBytesPerMs,
   required double rttMs,
   required int windowBytes,
 }) {
-  if (thrBytesPerMs <= 0 || rttMs <= 0 || windowBytes <= 0) return filePipelineWindows;
+  if (thrBytesPerMs <= 0 || rttMs <= 0 || windowBytes <= 0) return (filePipelineWindows, 0, 0, 0);
   final aim = (thrBytesPerMs * rttMs * 1.5 / windowBytes).ceil();
   final budgetWindows = filePipelineMaxInFlightBytes ~/ windowBytes;
   final drainWindows = (thrBytesPerMs * filePipelineDrainMs / windowBytes).floor();
   var ceiling = budgetWindows < 16 ? budgetWindows : 16;
   if (drainWindows < ceiling) ceiling = drainWindows;
   const floor = 2;
-  if (aim < floor) return floor;
-  if (aim > ceiling) return ceiling;
-  return aim;
+  if (aim < floor) return (floor, aim, drainWindows, budgetWindows);
+  if (aim > ceiling) return (ceiling, aim, drainWindows, budgetWindows);
+  return (aim, aim, drainWindows, budgetWindows);
+}
+
+int adaptivePipelineWindows({
+  required double thrBytesPerMs,
+  required double rttMs,
+  required int windowBytes,
+}) {
+  final (picked, _, _, _) = _pipelineWindowsDetailed(
+    thrBytesPerMs: thrBytesPerMs,
+    rttMs: rttMs,
+    windowBytes: windowBytes,
+  );
+  return picked;
 }
 
 /// Longest a pipeline's in-flight backlog may take to drain at the observed
@@ -339,22 +365,41 @@ extension DshFilesApi on DshClient {
     /// Keeps the current count until both estimators have data, and moves
     /// only when the target differs by more than ±1 (RTT jitter must not
     /// thrash the window count).
+    var lastReaimUs = 0;
+
     void reaimWindows() {
       // 只在真正无样本时让路(Bug 2):时间分母 max(…,1) 防除零;分子分母
       // 同窗口——都是首末交付之间的量。
       final first = thrFirstUs;
       final last = thrLastUs;
       if (rttMs <= 0 || first == null || last == null) return;
+      final nowUs = thrWatch.elapsedMicroseconds;
+      final gapMs = ((nowUs - lastReaimUs) / 1000.0).toStringAsFixed(0);
       final busyMs = ((last - first) / 1000.0).clamp(1.0, double.infinity);
-      final next = adaptivePipelineWindows(
-        thrBytesPerMs: thrBytes / busyMs,
+      final thrBytesPerMs = thrBytes / busyMs;
+      final (picked, aim, drainWindows, budgetWindows) = _pipelineWindowsDetailed(
+        thrBytesPerMs: thrBytesPerMs,
         rttMs: rttMs,
         windowBytes: fileWindowBytes,
       );
       thrBytes = 0;
       thrFirstUs = null;
       thrLastUs = null;
-      windows = adjustPipelineWindows(windows, next);
+      final prev = windows;
+      windows = adjustPipelineWindows(prev, picked);
+      if (filePipelineDiag) {
+        // 纯观测行:rtt 含排队(EMA),thr 为 busy-span;gap 是距上次 reaim 的
+        // 墙钟间隔——停顿期无交付无 reaim,gap 即停顿时长。
+        _pipelineDiag(
+          'reaim w=$prev→$windows aim=$aim drain=$drainWindows budget=$budgetWindows '
+          'rtt=${rttMs.toStringAsFixed(1)}ms thr=${thrBytesPerMs.toStringAsFixed(0)}B/ms '
+          'busy=${busyMs.toStringAsFixed(1)}ms gap=${gapMs}ms inFlight=${inFlight.length} delivered=$delivered',
+        );
+        if (windows != prev) {
+          _pipelineDiag('windows $prev→$windows (aim=$aim drain=$drainWindows budget=$budgetWindows gap=${gapMs}ms)');
+        }
+      }
+      lastReaimUs = nowUs;
     }
 
     /// Settles every answer still in flight from [from] on, without
