@@ -176,6 +176,25 @@ void main() {
     expect(host.errors, isEmpty);
   });
 
+  // 2026-12-15 用户现场实锤:2MiB×4=8MiB 在途在弱网 TCP 重传期排空可达数十秒,
+  // 同一条 SSH 隧道上的 WS pong / SSH keepalive reply 排在字节队尾被真饿死,
+  // 对端按 ping 无 pong 判死关链——「一波下载→停一阵→下一波」的锯齿。窗口
+  // 收紧到 256KiB 后总在途 1MiB,好网 ~0.05s / 烂网 ~2s 排空完,任何心跳线
+  // (15s/45s)都饿不死。本用例钉住总在途预算:谁把窗口/深度调回去,这条先红。
+  test('the in-flight byte budget stays inside the heartbeat drain bound', () {
+    expect(
+      fileWindowBytes * filePipelineWindows,
+      lessThanOrEqualTo(1 * 1024 * 1024),
+      reason: '总在途 ≤1MiB:弱网排空 ≤~2s,心跳回复排在字节队尾不可能饿死过 15s/45s 心跳线'
+          '(2026-12-15 现场:8MiB 在途饿死心跳=真断连锯齿;局域网 BDP≈100KB,1MiB 在途吞吐零损失)',
+    );
+    expect(
+      fileWindowBytes,
+      lessThanOrEqualTo(2 * 1024 * 1024),
+      reason: 'Host 单窗上限 2MiB,256KiB 合法',
+    );
+  });
+
   test('a changed version aborts at its offset while later in-flight answers are discarded', () async {
     final host = await _PipelinedHost.start(content: content, versions: const ['v1', 'v1', 'v2', 'v2']);
     addTearDown(host.close);

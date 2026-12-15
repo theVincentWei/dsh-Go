@@ -60,11 +60,24 @@ class DshFileWindow {
   final bool eof;
 }
 
-/// Byte window size for paged reads (the Host caps one window at 2 MiB).
-const int fileWindowBytes = 2 * 1024 * 1024;
+/// Byte window size for paged reads (the Host caps one window at 2 MiB; a
+/// smaller ask is always legal).
+///
+/// 256 KiB, not the Host maximum. The 4-window pipeline (ed24ac497) once put
+/// up to 8 MiB on the wire, and on a lossy link that backlog drains for tens
+/// of seconds — long enough to starve every heartbeat riding the same SSH
+/// tunnel: WS pongs and SSH keepalive replies queue behind the window bytes,
+/// so the peer / dart:io closes a link that is merely slow. One download
+/// burst, a stall, a reconnect, the next burst — the sawtooth the 2026-12-15
+/// field report pinned down ("since the 2 MiB×4 pipeline, downloads keep
+/// dropping; before it, they always ran through"). At 1 MiB total in flight
+/// the overlap ed24ac497 wanted stays intact (a LAN's BDP is ~100 KB, so
+/// throughput is untouched), while even a bad link drains the budget inside
+/// ~2 s — no 15 s/45 s heartbeat can starve behind it.
+const int fileWindowBytes = 256 * 1024;
 
 /// readBytes requests kept in flight while a read pages through a file: the
-/// first grid covers `filePipelineWindows × fileWindowBytes` (8 MiB) of
+/// first grid covers `filePipelineWindows × fileWindowBytes` (1 MiB) of
 /// lookahead, so one round trip of latency no longer sits between every two
 /// windows.
 const int filePipelineWindows = 4;

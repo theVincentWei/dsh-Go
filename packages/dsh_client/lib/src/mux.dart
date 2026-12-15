@@ -99,12 +99,15 @@ class MuxOptions {
   final Duration pingInterval;
 
   /// Widened [pingInterval] while logical streams are in flight (2026-12-15
-  /// download-disconnect fix): with the 4-window pipelines every pong queues
-  /// behind megabytes of in-flight window data on the same lossy SSH tunnel,
-  /// and dart:io closes the socket the moment one ping goes unanswered —
-  /// killing live links mid-download. 45 s rides out an 8 MiB pipeline on a
-  /// link degraded to ~0.2 MB/s; idle links keep [pingInterval] so genuine
-  /// dead-link detection stays fast.
+  /// download-disconnect fix): with pipelined reads every pong queues behind
+  /// in-flight window data on the same SSH tunnel, and dart:io closes the
+  /// socket the moment one ping goes unanswered — killing live links
+  /// mid-download. The pipeline now caps in-flight bytes at
+  /// `filePipelineWindows × fileWindowBytes` (1 MiB, files_api.dart), so a
+  /// pong cannot starve across that budget while the link still moves; the
+  /// wider interval stays as the second line of defense for a truly stalled
+  /// pipe, and idle links keep [pingInterval] so genuine dead-link detection
+  /// stays fast.
   final Duration busyPingInterval;
 
   /// Backoff caps per attempt (50-100 % jitter), the last one repeats; same
