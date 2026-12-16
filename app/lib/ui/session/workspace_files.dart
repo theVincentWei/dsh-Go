@@ -12,11 +12,12 @@ import '../files/workspace_browser.dart';
 import 'session_artifacts.dart';
 import 'workspace_upload.dart';
 
-/// `1.2 KB` / `340 B` / `3.4 MB`.
+/// `1.2 KB` / `340 B` / `3.4 MB` / `2.1 GB`.
 String formatBytes(int bytes) {
   if (bytes < 1024) return '$bytes B';
   if (bytes < 1024 * 1024) return '${(bytes / 1024).toStringAsFixed(1)} KB';
-  return '${(bytes / 1024 / 1024).toStringAsFixed(1)} MB';
+  if (bytes < 1024 * 1024 * 1024) return '${(bytes / 1024 / 1024).toStringAsFixed(1)} MB';
+  return '${(bytes / 1024 / 1024 / 1024).toStringAsFixed(1)} GB';
 }
 
 /// The workspace's files: delivered files atop the root, then the search
