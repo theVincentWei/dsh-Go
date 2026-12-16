@@ -26,6 +26,27 @@ class PetOverlayService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == ACTION_SNOOZE) {
+            // The snooze tap arrives through startForegroundService() too, so the FGS contract
+            // applies to this path as well: post the notification before returning, or the system
+            // kills us with ForegroundServiceDidNotStartInTimeException (seen on vivo V2458A /
+            // Android 16). Same typed-call-then-fallback handling as the normal path below.
+            ensureChannel(this)
+            val n = notification(this)
+            try {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                    startForeground(NOTIFICATION_ID, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
+                } else {
+                    startForeground(NOTIFICATION_ID, n)
+                }
+            } catch (e: Exception) {
+                Log.w("DshPet", "pet snooze could not go foreground", e)
+                try {
+                    startForeground(NOTIFICATION_ID, n)
+                } catch (e2: Exception) {
+                    Log.w("DshPet", "pet snooze foreground fallback failed", e2)
+                }
+            }
+            // The service stops right away either way, which also discharges the FGS obligation.
             PetOverlay.snoozeToday()
             return START_NOT_STICKY
         }
@@ -39,9 +60,19 @@ class PetOverlayService : Service() {
             }
             running = true
         } catch (e: Exception) {
-            Log.w("DshPet", "pet service could not go foreground", e)
-            running = false
-            stopSelf()
+            // The typed call can fail transiently on some ROMs (e.g. vivo frozen-app windows).
+            // Retry once with the untyped call instead of giving up: dropping out here leaves the
+            // service started-but-never-foreground, and the system kills it with
+            // ForegroundServiceDidNotStartInTimeException once the FGS timeout elapses.
+            Log.w("DshPet", "pet service could not go foreground (typed)", e)
+            try {
+                startForeground(NOTIFICATION_ID, n)
+                running = true
+            } catch (e2: Exception) {
+                Log.w("DshPet", "pet service foreground fallback failed", e2)
+                running = false
+                stopSelf()
+            }
         }
         return START_NOT_STICKY
     }
