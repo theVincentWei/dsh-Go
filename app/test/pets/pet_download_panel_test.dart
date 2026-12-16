@@ -23,15 +23,20 @@ void main() {
       UncontrolledProviderScope(
         container: container,
         child: const MaterialApp(
-          home: Scaffold(
-            body: DownloadTasksPanel(
-              onOpen: _noopOpen,
-            ),
-          ),
+          home: Scaffold(body: DownloadTasksPanel(onOpen: _noopOpen)),
         ),
       ),
     );
     await tester.pump();
+  }
+
+  /// 清空任务表。任务存在期间任务表持有 500ms 周期 tick timer,
+  /// widget 测试退出前必须撤掉,否则撞 pending-timer 不变量检查。
+  void drainTasks() {
+    final notifier = container.read(downloadTasksProvider.notifier);
+    for (final t in container.read(downloadTasksProvider).toList()) {
+      notifier.finish(key: t.key);
+    }
   }
 
   testWidgets('列出任务:名字、百分比、取消即出列', (tester) async {
@@ -63,6 +68,7 @@ void main() {
     await tester.tap(find.byTooltip(appL10n.updateCancelDownload).first);
     expect(a.cancelled, isTrue);
     expect(container.read(downloadTasksProvider).map((t) => t.key), ['k2']);
+    drainTasks();
   });
 
   testWidgets('面板显示实时速度', (tester) async {
@@ -82,6 +88,7 @@ void main() {
 
     expect(find.text('6%'), findsOneWidget);
     expect(find.textContaining('/s'), findsOneWidget, reason: '第二个样本后面板出现速度');
+    drainTasks();
   });
 
   test('container.listen 对任务表变更触发回调', () async {
@@ -120,7 +127,14 @@ void main() {
   });
 
   test('速度:连续采样给出 EMA 速率,停滞不再报旧值', () async {
-    final task = tasks.begin(key: 'v', label: 'l', path: '/root/l', host: HostRef.ssh('b'), sessionId: 's', total: 1 << 20);
+    final task = tasks.begin(
+      key: 'v',
+      label: 'l',
+      path: '/root/l',
+      host: HostRef.ssh('b'),
+      sessionId: 's',
+      total: 1 << 20,
+    );
     expect(task.speedBps, isNull, reason: '只有一个样本前没有速度');
 
     tasks.progress(key: 'v', received: 0);
@@ -132,22 +146,26 @@ void main() {
 
   testWidgets('点行回跳:带回任务的 host 与会话', (tester) async {
     final opened = <(HostRef, String)>[];
-    tasks.begin(key: 'k1', label: '季度报告.pdf', path: '/root/季度报告.pdf', host: HostRef.ssh('box'), sessionId: 's1', total: 10);
+    tasks.begin(
+      key: 'k1',
+      label: '季度报告.pdf',
+      path: '/root/季度报告.pdf',
+      host: HostRef.ssh('box'),
+      sessionId: 's1',
+      total: 10,
+    );
     await tester.pumpWidget(
       UncontrolledProviderScope(
         container: container,
         child: MaterialApp(
-          home: Scaffold(
-            body: DownloadTasksPanel(
-              onOpen: (host, sessionId) => opened.add((host, sessionId)),
-            ),
-          ),
+          home: Scaffold(body: DownloadTasksPanel(onOpen: (host, sessionId) => opened.add((host, sessionId)))),
         ),
       ),
     );
     await tester.tap(find.text('季度报告.pdf'));
     expect(opened, [const (HostRef.ssh('box'), 's1')]);
     expect(container.read(downloadTasksProvider), hasLength(1), reason: '跳转不取消任务');
+    drainTasks();
   });
 }
 
