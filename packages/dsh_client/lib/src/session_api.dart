@@ -738,11 +738,12 @@ class DshClient {
   // ---------------------------------------------------------------------------
   // Models, permissions and provider keys
 
-  /// `session/modelCatalog`: providers, models, reasoning efforts, default.
+  /// `models/catalog` (DSH >=0.2.3-alpha.3; was `session/modelCatalog`):
+  /// providers, models, reasoning efforts, default.
   Future<ModelCatalog> listModels() async {
     final read = tryBackgroundListRead(BackgroundListKind.models);
     if (read != null) return (await read) as ModelCatalog;
-    return ModelCatalog.fromJson(await rpc.call('session/modelCatalog'));
+    return ModelCatalog.fromJson(await rpc.call('models/catalog'));
   }
 
   /// Switch this session's model, retaining the selection-only API.

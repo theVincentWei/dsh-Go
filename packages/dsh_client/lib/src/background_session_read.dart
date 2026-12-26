@@ -24,7 +24,7 @@ import 'rpc_envelope.dart';
 /// crosses the isolate boundary; each branch constructs the existing DTOs.
 enum BackgroundListKind {
   sessions('session/list'),
-  models('session/modelCatalog'),
+  models('models/catalog'),
   providers('llm/listProviders'),
   configurableProviders('llm/listConfigurableProviders'),
   providerSettings('settings/describe'),
