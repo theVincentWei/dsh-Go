@@ -39,6 +39,11 @@ class MediaVideoPlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallH
     private val main = Handler(Looper.getMainLooper())
     // 并发容器:worker 线程的快照刷新要遍历它,主线程同时在做 open/close。
     private val clips = ConcurrentHashMap<Long, Clip>()
+    /** detach 的纯音频会话:页面关了播放继续(后台播的产品预期),通知栏是唯一停止
+     *  入口;换播/被挤掉/App 收尾才真正释放。上限 [DETACHED_CAPACITY],新的 detach
+     *  挤掉旧的。键 = detachKey(本地文件绝对路径/流式文件名)。 */
+    private val detached = LinkedHashMap<String, Clip>()
+    private val DETACHED_CAPACITY = 1
     private val posterWorker = Executors.newSingleThreadExecutor { r -> Thread(r, "dsh-video-poster").apply { isDaemon = true } }
     private val probing = AtomicBoolean(false)
     private var activity: Activity? = null
@@ -71,9 +76,11 @@ class MediaVideoPlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallH
 
     /** 纯音频(没有视频轨)也走这个播放器:画面交给 App 侧的音频形态渲染。
      *  player 由 worker 线程构造(open 时才存在),事件回调因此全部落在 worker;
-     *  跨线程读写的状态字段加 @Volatile。 */
+     *  跨线程读写的状态字段加 @Volatile。path 是断点续播的 detach 键(本地文件绝对
+     *  路径/流式文件名)。 */
     private class Clip(val producer: TextureRegistry.SurfaceProducer) {
         var player: MediaPlayer? = null
+        var path: String? = null
         @Volatile var prepared = false
         @Volatile var audioOnly = false
         var title = ""
@@ -205,27 +212,37 @@ class MediaVideoPlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallH
 
     private fun openFile(path: String?, result: MethodChannel.Result) {
         if (!MediaVideos.localFile(path)) { result.error("invalid", "a local video file is required", null); return }
-        startSession(File(path!!).name, { player -> FileInputStream(path!!).use { player.setDataSource(it.fd) } }, result)
+        // detach 键 = 绝对路径:同文件关页重开,原生断点续播。
+        startSession(path!!, File(path!!).name, { player -> FileInputStream(path!!).use { player.setDataSource(it.fd) } }, result)
     }
 
     private fun openUrl(url: String?, result: MethodChannel.Result) {
         if (!MediaVideos.loopbackUrl(url)) { result.error("invalid", "a loopback stream url is required", null); return }
         // 流式 URL 的路径末段就是展示用文件名(/v/<token>/<name>,VideoStreamServer._urlOf)。
+        // token 每次换流都变,detach 键退而用文件名近似同文件。
         val name = url?.let { runCatching { Uri.parse(it).lastPathSegment }.getOrNull() }
             ?.let { runCatching { Uri.decode(it) }.getOrNull() }
             ?.takeIf { it.isNotBlank() }
-        startSession(name ?: "", { player -> player.setDataSource(url!!) }, result)
+        startSession(name, name ?: "", { player -> player.setDataSource(url!!) }, result)
     }
 
-    private fun startSession(title: String, setSource: (MediaPlayer) -> Unit, result: MethodChannel.Result) {
+    private fun startSession(detachKey: String?, title: String, setSource: (MediaPlayer) -> Unit, result: MethodChannel.Result) {
+        // 断点续播:先把同键的 detached 摘出来(避免被下面的 closeAll 误杀),再收尾。
+        val resumed = detachKey?.let { detached.remove(it) }
         closeAll()
+        var resumeMs = 0
+        if (resumed != null) {
+            // 快照此刻的主体就是 resumed:position 即关页后播到的位置(≤1s 误差)。
+            resumeMs = snapshot.get().positionMs
+            releaseDetached(resumed)
+        }
         // TextureRegistry 只在主线程:create/回调/setSize/release 都是 platform 线程 API。
         val producer = try { textures.createSurfaceProducer() } catch (_: Exception) {
             result.error("unsupported", "cannot open video", null); return
         }
         val surface = producer
         val id = surface.id()
-        val clip = Clip(surface).also { it.pending = result; it.title = title }
+        val clip = Clip(surface).also { it.pending = result; it.title = title; it.path = detachKey }
         clips[id] = clip
         val timeout = Runnable { if (clip.pending != null) close(id, "timeout") }
         clip.timeout = timeout
@@ -288,6 +305,11 @@ class MediaVideoPlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallH
                         clip.prepared = true
                         clip.audioOnly = audioOnly
                         if (!audioOnly) main.post { if (clips[id] === clip) surface.setSize(mp.videoWidth, mp.videoHeight) }
+                        // 原生断点续播:关页 detach 记下的位置,prepared 后接着放。
+                        // Dart 自己的进度存档 seek 若随后到来(位置近似),后发覆盖,殊途同归。
+                        if (audioOnly && resumeMs > 500) runCatching {
+                            if (Build.VERSION.SDK_INT >= 26) mp.seekTo(resumeMs.toLong(), MediaPlayer.SEEK_CLOSEST_SYNC) else mp.seekTo(resumeMs)
+                        }
                         main.post {
                             clip.timeout?.let(main::removeCallbacks)
                             val pending = clip.pending
@@ -348,8 +370,10 @@ class MediaVideoPlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallH
         audio.abandonAudioFocus(listener)
     }
     private fun pauseAll() {
-        // 被打断(来电/抢焦点):全暂停。命令走 worker,收尾(常亮屏/服务档位)在快照刷新后。
-        val prepared = clips.values.filter { it.prepared && it.player != null }
+        // 被打断(来电/抢焦点):全暂停(active 与 detached 都算)。命令走 worker,
+        // 收尾(常亮屏/服务档位)在快照刷新后。
+        val prepared = (clips.values.asSequence() + detached.values.asSequence())
+            .filter { it.prepared && it.player != null }.toList()
         if (prepared.isNotEmpty()) {
             worker?.post {
                 prepared.forEach { runCatching { it.player?.pause() } }
@@ -362,13 +386,51 @@ class MediaVideoPlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallH
         }
         abandonFocus()
     }
-    private fun closeAll() { clips.keys.toList().forEach { close(it) }; abandonFocus() }
+    private fun closeAll() {
+        // App 级收尾/换播:active 与 detached 全部真正释放,detach 的断点随之作废。
+        clips.keys.toList().forEach { close(it, allowDetach = false) }
+        detached.values.toList().forEach { releaseDetached(it) }
+        detached.clear()
+        abandonFocus()
+        if (clips.isEmpty() && detached.isEmpty()) {
+            snapshot.set(PlaybackSnapshot())
+            runCatching { MediaPlaybackService.stop(app) }
+        }
+    }
+
+    /** 页面关了但播放继续:纯音频会话 detach 而不是释放。服务/通知/焦点原样保留
+     *  (还在播就继续挂),通知栏成为唯一的停止入口。 */
+    private fun detach(clip: Clip) {
+        val path = clip.path ?: return releaseDetached(clip)
+        while (detached.size >= DETACHED_CAPACITY) {
+            val eldest = detached.keys.firstOrNull() ?: break
+            detached.remove(eldest)?.let { releaseDetached(it) }
+        }
+        // texture 即刻归还:音频没有画面,detach 后不再需要 producer;
+        // cleanup 回调里的 pauseAll 有 clips 身份检查,不会误停 detached 的播放。
+        val p = clip.player
+        worker?.post { runCatching { p?.setSurface(null) } }
+        runCatching { clip.producer.release() }
+        detached[path] = clip
+    }
+
+    /** 真正释放一个 detached 会话(player 挪 worker release;producer 已在 detach 时归还)。 */
+    private fun releaseDetached(clip: Clip) {
+        clip.timeout?.let(main::removeCallbacks)
+        clip.pending = null
+        val player = clip.player
+        worker?.post {
+            runCatching { player?.release() }
+            refreshSnapshot()
+        }
+    }
 
     /** 纯音频的播放状态有变:让前台服务跟上(拉起/暂停态/收摊)。服务调用失败不致命——
      *  后台启动限制收紧的 ROM 上顶多丢保活与通知,播放本身不受影响。
      *  服务已死且没在播时不再拉活:那是用户刚 STOP/划掉通知收的摊,尊重它。 */
     private fun refreshService(completed: Boolean = false) {
-        if (clips.values.none { it.audioOnly }) return
+        // detached 会话也算数:页面关了播放还在,通知/服务必须继续跟上。
+        if (clips.values.none { it.audioOnly } && detached.isEmpty()) return
         runCatching {
             val playing = snapshot.get().audioPlaying
             when {
@@ -405,9 +467,13 @@ class MediaVideoPlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallH
     }
 
     private fun refreshSnapshot() {
-        val audio = clips.values.firstOrNull { it.audioOnly && it.prepared && it.player != null }
+        // detached 会话也在快照里:页面关了播放还在,通知/服务的读数不能断。
+        val audio = (clips.values.asSequence() + detached.values.asSequence())
+            .firstOrNull { it.audioOnly && it.prepared && it.player != null }
         val audioPlaying = audio?.let { isPlaying(it) } ?: false
-        val anyPlaying = audioPlaying || clips.values.any { it !== audio && it.prepared && isPlaying(it) }
+        val anyPlaying = audioPlaying ||
+            (clips.values.asSequence() + detached.values.asSequence())
+                .any { it !== audio && it.prepared && isPlaying(it) }
         val next = if (audio == null) {
             PlaybackSnapshot(playing = anyPlaying)
         } else {
@@ -450,7 +516,9 @@ class MediaVideoPlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallH
      *  返回值语义是「已受理」;生效后的服务刷新由 worker 完成回调(workerThenRefresh)
      *  负责,这里不再直接刷。 */
     private val playbackBridge = object : MediaPlaybackService.Bridge {
-        private fun clip(): Clip? = clips.values.firstOrNull { it.audioOnly && it.prepared }
+        // 通知栏控制的是后台正在放的那首:active 优先,没有则找 detached。
+        private fun clip(): Clip? = clips.values.firstOrNull { it.audioOnly && it.prepared && it.player != null }
+            ?: detached.values.firstOrNull { it.audioOnly && it.prepared && it.player != null }
         override fun title(): String = snapshot.get().title.ifBlank { clip()?.title ?: "" }
         override fun playing(): Boolean = snapshot.get().audioPlaying
         override fun positionMs(): Int = snapshot.get().positionMs
@@ -506,11 +574,17 @@ class MediaVideoPlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallH
         if (on) window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         else window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
     }
-    private fun close(id: Long, code: String = "closed") {
+    /** 关会话:纯音频的正常关闭(页面 dispose)走 detach——播放继续,不停播;
+     *  出错/超时/视频/App 收尾才真正释放。 */
+    private fun close(id: Long, code: String = "closed", allowDetach: Boolean = true) {
         val clip = clips.remove(id) ?: return
         clip.timeout?.let(main::removeCallbacks)
         clip.pending?.error(code, "video unavailable", null)
         clip.pending = null
+        if (allowDetach && code == "closed" && clip.audioOnly && clip.prepared && clip.player != null) {
+            detach(clip)
+            return
+        }
         val player = clip.player
         val producer = clip.producer
         // player.release 也是 media.server binder:挪 worker;producer(TextureRegistry)
@@ -520,7 +594,7 @@ class MediaVideoPlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallH
             refreshSnapshot()
         }
         runCatching { producer.release() }
-        if (clips.isEmpty()) {
+        if (clips.isEmpty() && detached.isEmpty()) {
             abandonFocus()
             // 会话全没了(页面关了/换片):前台服务与通知一并收掉,不常驻空转。
             snapshot.set(PlaybackSnapshot())
