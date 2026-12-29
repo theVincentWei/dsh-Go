@@ -185,6 +185,9 @@ dependencies {
     implementation("org.bouncycastle:bcpkix-jdk15to18:1.81")
     implementation("androidx.webkit:webkit:1.15.0") // Apache-2.0: web islands' force dark (webview_flutter's own version)
 
+    // 音频产物后台播放 (media/MediaPlaybackService.kt): MediaSessionCompat + MediaStyle 通知。
+    implementation("androidx.media:media:1.7.0") // Apache-2.0
+
     // Dimina(星河)小程序容器 — AppHub M0 POC (feat/apphub-dimina). Pinned JitPack
     // tag (never latest.release in real builds); JitPack repo already configured
     // in the root build.gradle.kts for libadb-android.
