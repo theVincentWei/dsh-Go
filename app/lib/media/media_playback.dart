@@ -201,7 +201,9 @@ class MediaPlayback extends ChangeNotifier with WidgetsBindingObserver {
       _poller?.cancel();
       unawaited(_saveProgress(force: true));
       final handle = _handle;
-      if (handle != null) {
+      // 纯音频退后台/锁屏继续播(原生侧前台服务保活、通知栏可控制),不暂停;
+      // 视频有画面才有前台在播的意义,退后台仍然暂停(原生侧同样只暂停视频)。
+      if (handle != null && !handle.audioOnly) {
         unawaited(video.pause(handle.texture).catchError((Object _) {}));
         final previous = _state;
         if (previous != null) {

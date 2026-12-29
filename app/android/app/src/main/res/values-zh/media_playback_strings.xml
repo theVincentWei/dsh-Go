@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 音频产物后台播放 (media/MediaPlaybackService.kt)：通知渠道与控制条文案。 -->
+<resources>
+    <string name="media_playback_channel">音频播放</string>
+    <string name="media_playback_fallback_title">音频</string>
+    <string name="media_playback_play">播放</string>
+    <string name="media_playback_pause">暂停</string>
+</resources>
